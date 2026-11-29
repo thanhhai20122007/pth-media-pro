@@ -223,11 +223,11 @@ def _erase_single_roi(roi_bgr: np.ndarray, rmask_255: np.ndarray, mode: str = "a
     mean_luma_diff = float(np.median(np.mean(diff[core], axis=1)))
 
     sat_zone = interior_mask if np.any(interior_mask) else core
-    has_pure_white = float(np.percentile(np.min(cur[sat_zone], axis=1), 65)) > 236.0 and float(np.median(np.mean(cur[sat_zone] - bg_ref[sat_zone], axis=1))) > 14.0
-    has_pure_black = float(np.percentile(np.max(cur[sat_zone], axis=1), 35)) < 26.0 and float(np.median(np.mean(bg_ref[sat_zone] - cur[sat_zone], axis=1))) > 14.0
+    has_pure_white = float(np.percentile(np.min(cur[sat_zone], axis=1), 75)) > 232.0 and float(np.percentile(np.mean(cur[sat_zone] - bg_ref[sat_zone], axis=1), 75)) > 22.0
+    has_pure_black = float(np.percentile(np.max(cur[sat_zone], axis=1), 25)) < 28.0 and float(np.percentile(np.mean(bg_ref[sat_zone] - cur[sat_zone], axis=1), 75)) > 22.0
     is_opaque_region = (mode == "auto") and (
-        med_mag > 105.0
-        or color_spread > 38.0
+        med_mag > 95.0
+        or color_spread > 36.0
         or has_pure_white
         or has_pure_black
         or (np.any(interior_mask) and float(np.median(lap[ring_mask])) > 4.0 and texture_survival < 0.28)
@@ -263,6 +263,10 @@ def _erase_single_roi(roi_bgr: np.ndarray, rmask_255: np.ndarray, mode: str = "a
     if mode == "faint":
         solid_w = np.clip((alpha_eff - 0.78) / 0.16, 0.0, 1.0)[..., None]
         used_label = "faint_deblend"
+    elif float(np.percentile(alpha_eff[core], 80)) > 0.72:
+        # Nếu phần lớn nét logo đặc đậm (alpha >= 0.72), dùng hoàn toàn hybrid inpaint để tránh sót viền chữ trên nền sáng/hoa
+        solid_w = np.ones_like(alpha_eff)[..., None]
+        used_label = "auto_solid_hybrid"
     else:
         solid_w = np.clip((alpha_eff - 0.60) / 0.20, 0.0, 1.0)[..., None]
         used_label = "auto_deblend_hybrid"
@@ -286,10 +290,10 @@ def _extract_polarity_clusters(
 ) -> List[Tuple[np.ndarray, float]]:
     """Tách thành phần chữ/icon trên 1 kênh cực tính (sáng riêng hoặc tối riêng) dùng ngưỡng thích ứng cục bộ"""
     raw = np.where(saliency_map > adaptive_th, 255, 0).astype(np.uint8)
-    raw[:4, :] = 0
-    raw[-4:, :] = 0
-    raw[:, :4] = 0
-    raw[:, -4:] = 0
+    raw[:6, :] = 0
+    raw[-6:, :] = 0
+    raw[:, :6] = 0
+    raw[:, -6:] = 0
 
     n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(raw, connectivity=8)
     clean = np.zeros_like(raw)
