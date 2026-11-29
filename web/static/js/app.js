@@ -1583,3 +1583,435 @@ async function submitCustomWatermark() {
     }
 }
 
+// ==================== AI IMAGE WATERMARK REMOVER STUDIO ====================
+let aiWmState = {
+    file: null,
+    origUrl: null,
+    resultUrl: null,
+    resultFilename: null,
+    tool: 'brush',      // 'brush' | 'box' | 'eraser'
+    drawing: false,
+    startX: 0,
+    startY: 0,
+    lastX: 0,
+    lastY: 0,
+    boxSnapshot: null,
+    history: [],        // Array of ImageData (max 12)
+    eventsBound: false
+};
+
+function openAiWmModal() {
+    openModal('aiWmModal');
+    bindAiWmEventsOnce();
+}
+
+function bindAiWmEventsOnce() {
+    if (aiWmState.eventsBound) return;
+    aiWmState.eventsBound = true;
+
+    const dropZone = document.getElementById('aiWmDropZone');
+    if (dropZone) {
+        dropZone.addEventListener('dragover', (e) => {
+            e.preventDefault();
+            dropZone.classList.add('border-fuchsia-400', 'bg-slate-900/90');
+        });
+        dropZone.addEventListener('dragleave', () => {
+            dropZone.classList.remove('border-fuchsia-400', 'bg-slate-900/90');
+        });
+        dropZone.addEventListener('drop', (e) => {
+            e.preventDefault();
+            dropZone.classList.remove('border-fuchsia-400', 'bg-slate-900/90');
+            const f = e.dataTransfer?.files?.[0];
+            if (f && f.type.startsWith('image/')) loadAiWmFile(f);
+        });
+    }
+
+    window.addEventListener('paste', (e) => {
+        const modal = document.getElementById('aiWmModal');
+        if (!modal || modal.classList.contains('hidden')) return;
+        const items = e.clipboardData?.items || [];
+        for (const it of items) {
+            if (it.type && it.type.startsWith('image/')) {
+                const blob = it.getAsFile();
+                if (blob) {
+                    loadAiWmFile(new File([blob], `pasted_${Date.now()}.png`, { type: blob.type || 'image/png' }));
+                    e.preventDefault();
+                    break;
+                }
+            }
+        }
+    });
+
+    window.addEventListener('keydown', (e) => {
+        const modal = document.getElementById('aiWmModal');
+        if (!modal || modal.classList.contains('hidden')) return;
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+            e.preventDefault();
+            undoAiWmMask();
+        }
+    });
+
+    const maskCanvas = document.getElementById('aiWmMaskCanvas');
+    if (maskCanvas) {
+        maskCanvas.addEventListener('pointerdown', onAiWmPointerDown);
+        maskCanvas.addEventListener('pointermove', onAiWmPointerMove);
+        maskCanvas.addEventListener('pointerup', onAiWmPointerUp);
+        maskCanvas.addEventListener('pointercancel', onAiWmPointerUp);
+    }
+}
+
+function handleAiWmFileSelect(event) {
+    const f = event.target?.files?.[0];
+    if (f) loadAiWmFile(f);
+}
+
+function loadAiWmFile(file) {
+    if (file.size > 25 * 1024 * 1024) {
+        showToast('Ảnh quá lớn (tối đa 25MB)!', 'error');
+        return;
+    }
+    if (aiWmState.origUrl) URL.revokeObjectURL(aiWmState.origUrl);
+
+    aiWmState.file = file;
+    aiWmState.origUrl = URL.createObjectURL(file);
+    aiWmState.resultUrl = null;
+    aiWmState.history = [];
+
+    const img = new Image();
+    img.onload = () => {
+        const base = document.getElementById('aiWmBaseCanvas');
+        const mask = document.getElementById('aiWmMaskCanvas');
+        if (!base || !mask) return;
+
+        base.width = img.naturalWidth;
+        base.height = img.naturalHeight;
+        mask.width = img.naturalWidth;
+        mask.height = img.naturalHeight;
+
+        const bctx = base.getContext('2d');
+        bctx.clearRect(0, 0, base.width, base.height);
+        bctx.drawImage(img, 0, 0);
+
+        const mctx = mask.getContext('2d');
+        mctx.clearRect(0, 0, mask.width, mask.height);
+
+        document.getElementById('aiWmDropZone')?.classList.add('hidden');
+        document.getElementById('aiWmWorkspace')?.classList.remove('hidden');
+        document.getElementById('aiWmEditorStage')?.classList.remove('hidden');
+        document.getElementById('aiWmCompareStage')?.classList.add('hidden');
+        document.getElementById('aiWmDownloadLink')?.classList.add('hidden');
+
+        // Scale brush size gracefully relative to high-res images
+        const suggestedBrush = Math.max(12, Math.min(80, Math.round(Math.min(img.naturalWidth, img.naturalHeight) * 0.032)));
+        const brushSlider = document.getElementById('aiWmBrushSize');
+        const brushLabel = document.getElementById('aiWmBrushLabel');
+        if (brushSlider) brushSlider.value = suggestedBrush;
+        if (brushLabel) brushLabel.textContent = `${suggestedBrush}px`;
+
+        showToast(`Đã nạp ảnh (${img.naturalWidth}×${img.naturalHeight}). Tô logo hoặc bấm "Tự động tìm"!`, 'info');
+    };
+    img.onerror = () => showToast('Không thể đọc định dạng ảnh này!', 'error');
+    img.src = aiWmState.origUrl;
+}
+
+function resetAiWmUpload() {
+    const inp = document.getElementById('aiWmFileInput');
+    if (inp) inp.value = '';
+    if (aiWmState.origUrl) URL.revokeObjectURL(aiWmState.origUrl);
+    aiWmState.file = null;
+    aiWmState.origUrl = null;
+    aiWmState.resultUrl = null;
+    aiWmState.history = [];
+    document.getElementById('aiWmDropZone')?.classList.remove('hidden');
+    document.getElementById('aiWmWorkspace')?.classList.add('hidden');
+}
+
+function setAiWmTool(tool) {
+    aiWmState.tool = tool;
+    const map = {
+        brush: ['aiWmToolBrushBtn', 'bg-rose-600 text-white font-bold shadow'],
+        box: ['aiWmToolBoxBtn', 'bg-rose-600 text-white font-bold shadow'],
+        eraser: ['aiWmToolEraserBtn', 'bg-amber-600 text-white font-bold shadow']
+    };
+    const idleCls = 'bg-slate-900 text-slate-300 hover:text-white border border-slate-700 font-semibold';
+    for (const [k, [id, activeCls]] of Object.entries(map)) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        el.className = `px-2.5 py-1.5 rounded-lg transition flex items-center space-x-1 ${k === tool ? activeCls : idleCls}`;
+    }
+    const refineEl = document.getElementById('aiWmRefineMask');
+    if (refineEl) {
+        refineEl.checked = (tool === 'box');
+    }
+}
+
+function pushAiWmHistory() {
+    const mask = document.getElementById('aiWmMaskCanvas');
+    if (!mask) return;
+    const ctx = mask.getContext('2d', { willReadFrequently: true });
+    aiWmState.history.push(ctx.getImageData(0, 0, mask.width, mask.height));
+    if (aiWmState.history.length > 12) aiWmState.history.shift();
+}
+
+function undoAiWmMask() {
+    if (!aiWmState.history.length) return;
+    const mask = document.getElementById('aiWmMaskCanvas');
+    if (!mask) return;
+    const ctx = mask.getContext('2d');
+    const prev = aiWmState.history.pop();
+    ctx.putImageData(prev, 0, 0);
+}
+
+function clearAiWmMask() {
+    const mask = document.getElementById('aiWmMaskCanvas');
+    if (!mask) return;
+    pushAiWmHistory();
+    mask.getContext('2d').clearRect(0, 0, mask.width, mask.height);
+}
+
+function getAiWmCoords(e) {
+    const mask = document.getElementById('aiWmMaskCanvas');
+    const rect = mask.getBoundingClientRect();
+    return {
+        x: (e.clientX - rect.left) * (mask.width / Math.max(rect.width, 1)),
+        y: (e.clientY - rect.top) * (mask.height / Math.max(rect.height, 1))
+    };
+}
+
+function onAiWmPointerDown(e) {
+    if (!aiWmState.file) return;
+    e.preventDefault();
+    const mask = document.getElementById('aiWmMaskCanvas');
+    mask.setPointerCapture(e.pointerId);
+    pushAiWmHistory();
+
+    const { x, y } = getAiWmCoords(e);
+    aiWmState.drawing = true;
+    aiWmState.startX = x;
+    aiWmState.startY = y;
+    aiWmState.lastX = x;
+    aiWmState.lastY = y;
+
+    const ctx = mask.getContext('2d', { willReadFrequently: true });
+    if (aiWmState.tool === 'box') {
+        aiWmState.boxSnapshot = ctx.getImageData(0, 0, mask.width, mask.height);
+    } else {
+        drawAiWmStroke(ctx, x, y, x, y);
+    }
+}
+
+function onAiWmPointerMove(e) {
+    if (!aiWmState.drawing) return;
+    e.preventDefault();
+    const mask = document.getElementById('aiWmMaskCanvas');
+    const ctx = mask.getContext('2d');
+    const { x, y } = getAiWmCoords(e);
+
+    if (aiWmState.tool === 'box') {
+        if (aiWmState.boxSnapshot) ctx.putImageData(aiWmState.boxSnapshot, 0, 0);
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.fillStyle = '#f43f5e';
+        const rx = Math.min(aiWmState.startX, x);
+        const ry = Math.min(aiWmState.startY, y);
+        const rw = Math.abs(x - aiWmState.startX);
+        const rh = Math.abs(y - aiWmState.startY);
+        ctx.fillRect(rx, ry, rw, rh);
+        ctx.restore();
+    } else {
+        drawAiWmStroke(ctx, aiWmState.lastX, aiWmState.lastY, x, y);
+        aiWmState.lastX = x;
+        aiWmState.lastY = y;
+    }
+}
+
+function onAiWmPointerUp(e) {
+    if (!aiWmState.drawing) return;
+    aiWmState.drawing = false;
+    aiWmState.boxSnapshot = null;
+    try {
+        document.getElementById('aiWmMaskCanvas')?.releasePointerCapture(e.pointerId);
+    } catch (_) {}
+}
+
+function drawAiWmStroke(ctx, x0, y0, x1, y1) {
+    const brushPx = parseInt(document.getElementById('aiWmBrushSize')?.value) || 28;
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = brushPx;
+    if (aiWmState.tool === 'eraser') {
+        ctx.globalCompositeOperation = 'destination-out';
+        ctx.strokeStyle = '#000000';
+    } else {
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.strokeStyle = '#f43f5e';
+    }
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+    ctx.stroke();
+    ctx.restore();
+}
+
+function maskCanvasHasPixels(maskCanvas) {
+    const ctx = maskCanvas.getContext('2d', { willReadFrequently: true });
+    const data = ctx.getImageData(0, 0, maskCanvas.width, maskCanvas.height).data;
+    for (let i = 3; i < data.length; i += 16) {
+        if (data[i] > 20) return true;
+    }
+    return false;
+}
+
+async function detectAiWmCorner(corner) {
+    if (!aiWmState.file) {
+        showToast('Vui lòng chọn ảnh trước!', 'warning');
+        return;
+    }
+    backToAiWmEditor();
+    showToast('🔍 Đang dò tìm vị trí logo AI...', 'info');
+
+    const fd = new FormData();
+    fd.append('file', aiWmState.file);
+    fd.append('corner', corner || 'auto');
+    fd.append('sensitivity', 'medium');
+
+    try {
+        const res = await fetch('/api/ai/watermark-detect', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (!res.ok) {
+            showToast(data.detail || 'Không tìm thấy logo rõ ràng ở góc này', 'warning');
+            return;
+        }
+        if (!data.detected_pixels || !data.mask_data_url) {
+            showToast('Chưa phát hiện logo rõ ở góc này — hãy dùng Cọ Tô hoặc Khoanh Khung trực tiếp!', 'warning');
+            return;
+        }
+
+        const maskImg = new Image();
+        maskImg.onload = () => {
+            const maskCanvas = document.getElementById('aiWmMaskCanvas');
+            if (!maskCanvas) return;
+            pushAiWmHistory();
+            const ctx = maskCanvas.getContext('2d');
+            if (corner !== 'all_corners') {
+                ctx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+            }
+            ctx.drawImage(maskImg, 0, 0, maskCanvas.width, maskCanvas.height);
+
+            const refineEl = document.getElementById('aiWmRefineMask');
+            if (refineEl) refineEl.checked = false;
+
+            const typeTxt = data.estimated_type === 'faint' ? 'Logo Mờ' : 'Logo Đậm';
+            showToast(`🎯 Đã khoanh vùng (${typeTxt} • ${data.best_corner}). Bạn có thể tô thêm hoặc bấm "Xóa Logo Ngay"!`, 'success');
+        };
+        maskImg.src = data.mask_data_url;
+    } catch (e) {
+        showToast('Lỗi kết nối khi dò tìm logo', 'error');
+    }
+}
+
+async function submitAiWatermarkRemove() {
+    if (!aiWmState.file) {
+        showToast('Vui lòng chọn ảnh cần xóa logo!', 'warning');
+        return;
+    }
+
+    const maskCanvas = document.getElementById('aiWmMaskCanvas');
+    const mode = document.getElementById('aiWmModeSelect')?.value || 'auto';
+    const refineMask = document.getElementById('aiWmRefineMask')?.checked ? 'true' : 'false';
+    const hasDrawnMask = maskCanvas && maskCanvasHasPixels(maskCanvas);
+
+    const btn = document.getElementById('btnAiWmProcess');
+    if (btn) {
+        btn.disabled = true;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>Đang khôi phục ảnh...</span>`;
+    }
+
+    try {
+        const fd = new FormData();
+        fd.append('file', aiWmState.file);
+        fd.append('corner', 'auto');
+        fd.append('mode', mode);
+        fd.append('refine_mask', refineMask);
+        fd.append('sensitivity', 'medium');
+        fd.append('output_format', 'auto');
+
+        if (hasDrawnMask) {
+            const maskBlob = await new Promise((resolve) => maskCanvas.toBlob(resolve, 'image/png'));
+            if (maskBlob) fd.append('mask', maskBlob, 'mask.png');
+        }
+
+        const res = await fetch('/api/ai/watermark-remove', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (!res.ok) {
+            showToast(data.detail || 'Không thể xóa logo ảnh này', 'error');
+            return;
+        }
+
+        aiWmState.resultUrl = `${data.result_url}?t=${Date.now()}`;
+        aiWmState.resultFilename = data.filename || 'clean_ai.png';
+
+        const beforeImg = document.getElementById('aiWmBeforeImg');
+        const afterImg = document.getElementById('aiWmAfterImg');
+        if (beforeImg) beforeImg.src = aiWmState.origUrl;
+        if (afterImg) afterImg.src = aiWmState.resultUrl;
+
+        document.getElementById('aiWmEditorStage')?.classList.add('hidden');
+        document.getElementById('aiWmCompareStage')?.classList.remove('hidden');
+
+        const dlLink = document.getElementById('aiWmDownloadLink');
+        if (dlLink) {
+            dlLink.href = data.download_url;
+            dlLink.setAttribute('download', aiWmState.resultFilename);
+            dlLink.classList.remove('hidden');
+        }
+
+        const modeDesc = (data.mode_used || '').includes('deblend')
+            ? 'Giải ngược Alpha giữ nền thật'
+            : 'Tái tạo vân Shift-Map + FSR';
+        const badge = document.getElementById('aiWmResultBadge');
+        if (badge) {
+            badge.textContent = `✅ Xóa sạch hoàn tất (${modeDesc} • ${(data.elapsed_ms / 1000).toFixed(2)}s) — Kéo thanh giữa để so sánh!`;
+        }
+        updateAiWmSplit(18);
+        showToast('✨ Đã xóa sạch logo và khôi phục nền ảnh!', 'success');
+    } catch (e) {
+        showToast('Lỗi mạng khi xử lý ảnh', 'error');
+    } finally {
+        if (btn) {
+            btn.disabled = false;
+            btn.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles"></i><span>Xóa Logo Ngay</span>`;
+        }
+    }
+}
+
+function updateAiWmSplit(val) {
+    const pct = Math.max(0, Math.min(100, Number(val)));
+    const clip = document.getElementById('aiWmAfterClip');
+    const line = document.getElementById('aiWmSplitLine');
+    const slider = document.getElementById('aiWmSplitSlider');
+    if (clip) clip.style.clipPath = `inset(0 0 0 ${pct}%)`;
+    if (line) line.style.left = `${pct}%`;
+    if (slider && Number(slider.value) !== pct) slider.value = pct;
+}
+
+function backToAiWmEditor() {
+    document.getElementById('aiWmCompareStage')?.classList.add('hidden');
+    document.getElementById('aiWmEditorStage')?.classList.remove('hidden');
+}
+
+async function useCleanedAsInput() {
+    if (!aiWmState.resultUrl) return;
+    try {
+        const res = await fetch(aiWmState.resultUrl);
+        const blob = await res.blob();
+        const nextFile = new File([blob], aiWmState.resultFilename || 'clean_step.png', { type: blob.type || 'image/png' });
+        loadAiWmFile(nextFile);
+        showToast('🔄 Đã nạp ảnh vừa xử lý để bạn xóa tiếp vùng khác!', 'info');
+    } catch (e) {
+        showToast('Không thể nạp lại ảnh kết quả', 'error');
+    }
+}
+
+

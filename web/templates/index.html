@@ -94,6 +94,14 @@
                     <span>Thư mục tải về</span>
                 </button>
 
+                <!-- AI Image Watermark Remover Button -->
+                <button onclick="openAiWmModal()" class="flex items-center space-x-1.5 bg-gradient-to-r from-fuchsia-600/90 to-indigo-600/90 hover:from-fuchsia-500 hover:to-indigo-500 border border-fuchsia-400/30 text-white px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-bold transition shadow-md shadow-fuchsia-500/20" title="Xóa logo ảnh AI (Gemini, Ovlab, Kling...) dù mờ hay đậm mà vẫn giữ nguyên chi tiết nền">
+                    <i class="fa-solid fa-wand-magic-sparkles text-yellow-300"></i>
+                    <span class="hidden sm:inline">Xóa Logo Ảnh AI</span>
+                    <span class="sm:hidden">Xóa Logo</span>
+                    <span class="px-1 py-0.2 rounded bg-white/20 text-[9px] font-extrabold uppercase">MỚI</span>
+                </button>
+
                 <!-- Mobile Connect Button -->
                 <button onclick="openMobileModal()" class="flex items-center space-x-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 px-3 py-1.5 rounded-xl text-xs font-semibold transition shadow-sm" title="Mở trên Điện Thoại (4G/5G & Wi-Fi Không cần tài khoản)">
                     <i class="fa-solid fa-mobile-screen text-cyan-400"></i>
@@ -216,6 +224,16 @@
                             >
                                 <i class="fa-solid fa-layer-group text-cyan-400"></i>
                                 <span>Tải Hàng Loạt / Playlist</span>
+                            </button>
+
+                            <!-- AI Image Watermark Remover Quick Button -->
+                            <button
+                                type="button"
+                                onclick="openAiWmModal()"
+                                class="text-xs text-white bg-gradient-to-r from-fuchsia-600/85 to-violet-600/85 hover:from-fuchsia-500 hover:to-violet-500 border border-fuchsia-400/40 px-3 py-1.5 rounded-lg font-bold transition flex items-center space-x-1.5 shadow-sm"
+                            >
+                                <i class="fa-solid fa-eraser text-yellow-300"></i>
+                                <span>Xóa Logo Ảnh AI (Gemini / Ovlab...)</span>
                             </button>
                         </div>
                     </div>
@@ -1106,6 +1124,159 @@
                     <i class="fa-solid fa-stamp"></i>
                     <span>Đóng Dấu Bản Quyền Ngay</span>
                 </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- ==================== MODAL: AI IMAGE WATERMARK REMOVER STUDIO ==================== -->
+    <div id="aiWmModal" class="fixed inset-0 bg-slate-950/90 backdrop-blur-md z-50 flex items-center justify-center p-2 sm:p-4 hidden">
+        <div class="bg-slate-900 border border-fuchsia-500/30 rounded-2xl max-w-4xl w-full p-4 sm:p-5 shadow-2xl space-y-3.5 max-h-[95vh] overflow-y-auto">
+            <!-- Header -->
+            <div class="flex items-center justify-between border-b border-slate-800 pb-3">
+                <div class="flex items-center space-x-2.5">
+                    <div class="w-9 h-9 rounded-xl bg-gradient-to-tr from-fuchsia-500 to-indigo-500 flex items-center justify-center shadow-lg shadow-fuchsia-500/20">
+                        <i class="fa-solid fa-wand-magic-sparkles text-white"></i>
+                    </div>
+                    <div>
+                        <div class="flex items-center space-x-2">
+                            <h3 class="font-bold text-white text-base">Studio Xóa Logo Ảnh AI</h3>
+                            <span class="px-1.5 py-0.5 rounded bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/30 text-[10px] font-bold">MỜ &amp; ĐẬM</span>
+                        </div>
+                        <p class="text-[11px] text-slate-400">Xóa sạch logo Gemini, Ovlab, Kling, Dreamina, ChatGPT... khôi phục chi tiết thật không che mờ nền</p>
+                    </div>
+                </div>
+                <button onclick="closeModal('aiWmModal')" class="text-slate-400 hover:text-white p-1"><i class="fa-solid fa-xmark text-lg"></i></button>
+            </div>
+
+            <!-- Upload Zone (shown when no image loaded) -->
+            <div id="aiWmDropZone" onclick="document.getElementById('aiWmFileInput').click()" class="border-2 border-dashed border-slate-700 hover:border-fuchsia-400/70 bg-slate-950/60 hover:bg-slate-900/80 rounded-2xl p-8 sm:p-12 text-center cursor-pointer transition space-y-3">
+                <input type="file" id="aiWmFileInput" accept="image/png,image/jpeg,image/webp" class="hidden" onchange="handleAiWmFileSelect(event)">
+                <div class="w-14 h-14 mx-auto rounded-2xl bg-fuchsia-500/15 border border-fuchsia-500/30 flex items-center justify-center text-fuchsia-400 text-2xl">
+                    <i class="fa-regular fa-image"></i>
+                </div>
+                <div class="space-y-1">
+                    <div class="text-sm sm:text-base font-bold text-white">Chọn ảnh, kéo thả vào đây hoặc nhấn <kbd class="px-1.5 py-0.5 bg-slate-800 rounded text-fuchsia-300 font-mono text-xs">Ctrl+V</kbd> để dán ảnh</div>
+                    <p class="text-xs text-slate-400">Hỗ trợ PNG, JPG, WEBP chất lượng gốc (tối đa 25MB) • Hỗ trợ vẽ tay trên cả Điện Thoại &amp; Máy Tính</p>
+                </div>
+            </div>
+
+            <!-- Interactive Workspace (shown when image loaded) -->
+            <div id="aiWmWorkspace" class="hidden space-y-3">
+                <!-- Quick Auto-Detect Corner Bar -->
+                <div class="p-2.5 rounded-xl bg-slate-800/70 border border-slate-700/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span class="text-slate-300 font-semibold flex items-center space-x-1.5">
+                        <i class="fa-solid fa-crosshairs text-fuchsia-400"></i>
+                        <span>Quét Góc Nhanh:</span>
+                    </span>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <button type="button" onclick="detectAiWmCorner('auto')" class="px-2.5 py-1 rounded-lg bg-fuchsia-600/30 hover:bg-fuchsia-600/50 text-fuchsia-200 border border-fuchsia-500/40 font-semibold transition">
+                            <i class="fa-solid fa-radar mr-1"></i>Tự động tìm
+                        </button>
+                        <button type="button" onclick="detectAiWmCorner('bottom_right')" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">Dưới Phải (Gemini)</button>
+                        <button type="button" onclick="detectAiWmCorner('bottom_left')" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">Dưới Trái</button>
+                        <button type="button" onclick="detectAiWmCorner('top_right')" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">Trên Phải</button>
+                        <button type="button" onclick="detectAiWmCorner('top_left')" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-700 text-slate-200 border border-slate-700 transition">Trên Trái</button>
+                        <button type="button" onclick="detectAiWmCorner('all_corners')" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-700 text-cyan-300 border border-slate-700 transition">Cả 4 Góc</button>
+                    </div>
+                </div>
+
+                <!-- Drawing & Mode Toolbar -->
+                <div class="p-2.5 rounded-xl bg-slate-800/70 border border-slate-700/80 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <button type="button" id="aiWmToolBrushBtn" onclick="setAiWmTool('brush')" class="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white font-bold shadow transition flex items-center space-x-1">
+                            <i class="fa-solid fa-paintbrush"></i><span>Cọ Tô Logo</span>
+                        </button>
+                        <button type="button" id="aiWmToolBoxBtn" onclick="setAiWmTool('box')" class="px-2.5 py-1.5 rounded-lg bg-slate-900 text-slate-300 hover:text-white border border-slate-700 font-semibold transition flex items-center space-x-1">
+                            <i class="fa-regular fa-square"></i><span>Khoanh Khung</span>
+                        </button>
+                        <button type="button" id="aiWmToolEraserBtn" onclick="setAiWmTool('eraser')" class="px-2.5 py-1.5 rounded-lg bg-slate-900 text-slate-300 hover:text-white border border-slate-700 font-semibold transition flex items-center space-x-1">
+                            <i class="fa-solid fa-eraser"></i><span>Tẩy Bớt</span>
+                        </button>
+                        <div class="flex items-center space-x-1.5 bg-slate-900/90 border border-slate-700 px-2 py-1 rounded-lg">
+                            <span class="text-slate-400 text-[11px]">Cỡ cọ:</span>
+                            <input type="range" id="aiWmBrushSize" min="6" max="90" value="28" oninput="document.getElementById('aiWmBrushLabel').textContent = this.value + 'px'" class="w-20 accent-fuchsia-500 cursor-pointer">
+                            <span id="aiWmBrushLabel" class="font-mono text-fuchsia-300 font-bold text-[11px] w-8">28px</span>
+                        </div>
+                        <button type="button" onclick="undoAiWmMask()" class="px-2 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-700 text-slate-300 border border-slate-700 transition" title="Hoàn tác nét vừa vẽ (Ctrl+Z)">
+                            <i class="fa-solid fa-rotate-left"></i>
+                        </button>
+                        <button type="button" onclick="clearAiWmMask()" class="px-2 py-1.5 rounded-lg bg-slate-900 hover:bg-rose-900/40 text-rose-300 border border-slate-700 transition" title="Xóa toàn bộ vùng tô đỏ">
+                            <i class="fa-solid fa-trash-can"></i>
+                        </button>
+                    </div>
+
+                    <div class="flex flex-wrap items-center gap-2">
+                        <label class="flex items-center space-x-1.5 cursor-pointer bg-slate-900/80 border border-slate-700 px-2.5 py-1 rounded-lg" title="Khi kéo khung rộng trùm lên chữ, tự động tách gọn đúng nét chữ để không làm nhòe kẽ nền ở giữa">
+                            <input type="checkbox" id="aiWmRefineMask" class="accent-fuchsia-500 rounded">
+                            <span class="text-[11px] text-slate-200 font-semibold">Tách nét thông minh</span>
+                        </label>
+                        <select id="aiWmModeSelect" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-semibold text-[11px] focus:outline-none focus:border-fuchsia-500">
+                            <option value="auto" selected>🤖 Tự nhận Mờ / Đậm (Khuyên dùng)</option>
+                            <option value="faint">💧 Logo Mờ (Gemini / Chữ mờ - giữ nền thật)</option>
+                            <option value="solid">🧱 Logo Đậm / Khối Kín (Ovlab - tái tạo vân)</option>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- Stage 1: Canvas Mask Editor -->
+                <div id="aiWmEditorStage" class="relative bg-slate-950 border border-slate-800 rounded-xl flex items-center justify-center overflow-hidden p-2 min-h-[260px]">
+                    <div id="aiWmCanvasWrap" class="relative inline-block max-w-full max-h-[55vh] select-none shadow-lg">
+                        <canvas id="aiWmBaseCanvas" class="block max-w-full max-h-[55vh] rounded-lg"></canvas>
+                        <canvas id="aiWmMaskCanvas" class="absolute inset-0 w-full h-full rounded-lg cursor-crosshair touch-none" style="opacity: 0.62;"></canvas>
+                    </div>
+                </div>
+
+                <!-- Stage 2: Before / After Split Comparison -->
+                <div id="aiWmCompareStage" class="hidden space-y-2.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span id="aiWmResultBadge" class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
+                            ✅ Đã xóa logo sạch sẽ! Kéo thanh giữa để so sánh Trước &amp; Sau
+                        </span>
+                        <div class="flex items-center space-x-2">
+                            <button type="button" onclick="backToAiWmEditor()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold transition">
+                                <i class="fa-solid fa-pen-to-square mr-1"></i>Sửa lại vùng chọn
+                            </button>
+                            <button type="button" onclick="useCleanedAsInput()" class="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-semibold transition">
+                                <i class="fa-solid fa-layer-group mr-1"></i>Xóa tiếp vùng khác
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="relative bg-slate-950 border border-slate-800 rounded-xl flex items-center justify-center overflow-hidden p-2">
+                        <div id="aiWmCompareWrap" class="relative inline-block max-w-full max-h-[55vh] select-none overflow-hidden rounded-lg">
+                            <img id="aiWmBeforeImg" class="block max-w-full max-h-[55vh] object-contain pointer-events-none" alt="Ảnh gốc">
+                            <div id="aiWmAfterClip" class="absolute inset-0 pointer-events-none" style="clip-path: inset(0 0 0 50%);">
+                                <img id="aiWmAfterImg" class="w-full h-full object-contain" alt="Ảnh đã xóa logo">
+                            </div>
+                            <div id="aiWmSplitLine" class="absolute top-0 bottom-0 w-0.5 bg-emerald-400 shadow-[0_0_8px_#34d399] pointer-events-none" style="left: 50%;">
+                                <div class="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-7 h-7 rounded-full bg-emerald-500 text-slate-950 flex items-center justify-center shadow-lg font-bold text-xs">
+                                    <i class="fa-solid fa-left-right"></i>
+                                </div>
+                            </div>
+                            <span class="absolute top-2 left-2 px-2 py-0.5 rounded bg-slate-950/80 text-rose-300 text-[10px] font-bold pointer-events-none">TRƯỚC</span>
+                            <span class="absolute top-2 right-2 px-2 py-0.5 rounded bg-slate-950/80 text-emerald-300 text-[10px] font-bold pointer-events-none">SAU XÓA</span>
+                            <input type="range" id="aiWmSplitSlider" min="0" max="100" value="50" oninput="updateAiWmSplit(this.value)" class="absolute inset-0 w-full h-full opacity-0 cursor-ew-resize m-0">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Footer Controls -->
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
+                    <button type="button" onclick="resetAiWmUpload()" class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition">
+                        <i class="fa-regular fa-folder-open mr-1"></i>Chọn ảnh khác
+                    </button>
+
+                    <div class="flex flex-wrap items-center gap-2">
+                        <button type="button" onclick="closeModal('aiWmModal')" class="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 hover:bg-slate-700 text-xs font-semibold">Đóng</button>
+                        <a id="aiWmDownloadLink" href="#" download="clean_ai.png" class="hidden px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold shadow-lg shadow-emerald-500/20 flex items-center space-x-1.5 transition">
+                            <i class="fa-solid fa-download"></i><span>Tải Ảnh Sạch Full HD</span>
+                        </a>
+                        <button type="button" id="btnAiWmProcess" onclick="submitAiWatermarkRemove()" class="px-5 py-2 rounded-xl bg-gradient-to-r from-fuchsia-500 to-indigo-600 hover:from-fuchsia-600 hover:to-indigo-700 text-white text-xs font-bold shadow-lg shadow-fuchsia-500/25 flex items-center space-x-1.5 transition active:scale-95">
+                            <i class="fa-solid fa-wand-magic-sparkles"></i>
+                            <span>Xóa Logo Ngay</span>
+                        </button>
+                    </div>
+                </div>
             </div>
         </div>
     </div>

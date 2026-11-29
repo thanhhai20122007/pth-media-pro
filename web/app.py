@@ -4,10 +4,12 @@ import re
 import time
 import json
 import asyncio
+import base64
 import subprocess
 import mimetypes
+import uuid
 from typing import List, Dict, Optional
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks, Header, Request
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks, Header, Request, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -103,7 +105,7 @@ def get_build_id() -> str:
 
 
 SERVER_BUILD_ID = get_build_id()
-APP_VERSION = "V3.0 ULTRA"
+APP_VERSION = "V3.1 ULTRA"
 
 
 @app.middleware("http")
@@ -906,6 +908,135 @@ async def api_apply_watermark(req: WatermarkRequest, bg_tasks: BackgroundTasks):
 
     bg_tasks.add_task(run_wm)
     return {"status": "watermarking_started"}
+
+
+# ==================== TÍNH NĂNG 6: XÓA LOGO ẢNH AI (MỜ & ĐẬM KHÔNG CHE NỀN) ====================
+def _cleanup_old_ai_images(max_age_sec: int = 7200):
+    now = time.time()
+    try:
+        for fname in os.listdir(PROCESSED_DIR):
+            if fname.startswith("clean_ai_"):
+                fpath = os.path.join(PROCESSED_DIR, fname)
+                if os.path.isfile(fpath) and (now - os.path.getmtime(fpath) > max_age_sec):
+                    os.remove(fpath)
+    except Exception:
+        pass
+
+
+@app.post("/api/ai/watermark-detect")
+async def api_ai_watermark_detect(
+    file: UploadFile = File(...),
+    corner: str = Form("auto"),
+    sensitivity: str = Form("medium"),
+):
+    """Tự động dò tìm logo/watermark AI ở góc ảnh (Gemini, Ovlab, Kling, ChatGPT...) và trả về mask overlay"""
+    from core.watermark_remover import (
+        decode_image_bytes,
+        detect_corner_watermark_mask,
+        mask_to_overlay_png_bytes,
+    )
+
+    raw = await file.read()
+    if len(raw) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Ảnh quá lớn (tối đa 25MB)")
+
+    try:
+        bgr, _ = decode_image_bytes(raw)
+        mask_255, meta = detect_corner_watermark_mask(bgr, corner=corner, sensitivity=sensitivity)
+        overlay_png = mask_to_overlay_png_bytes(mask_255)
+        mask_b64 = "data:image/png;base64," + base64.b64encode(overlay_png).decode("ascii")
+        return {"status": "success", **meta, "mask_data_url": mask_b64}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Không thể phân tích ảnh: {str(e)[:180]}")
+
+
+@app.post("/api/ai/watermark-remove")
+async def api_ai_watermark_remove(
+    file: UploadFile = File(...),
+    mask: Optional[UploadFile] = File(None),
+    corner: str = Form("auto"),
+    mode: str = Form("auto"),
+    refine_mask: str = Form("false"),
+    sensitivity: str = Form("medium"),
+    output_format: str = Form("auto"),
+):
+    """Xóa logo/watermark AI (cả mờ lẫn đậm) khỏi ảnh với công nghệ giải ngược Alpha + FSR_FAST + ShiftMap"""
+    from core.watermark_remover import (
+        decode_image_bytes,
+        decode_mask_bytes,
+        detect_corner_watermark_mask,
+        encode_image_bytes,
+        remove_watermark,
+    )
+
+    raw = await file.read()
+    if len(raw) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Ảnh quá lớn (tối đa 25MB)")
+
+    try:
+        bgr, orig_ext = decode_image_bytes(raw)
+        h, w = bgr.shape[:2]
+
+        mask_255 = None
+        if mask is not None:
+            m_bytes = await mask.read()
+            if m_bytes:
+                mask_255 = decode_mask_bytes(m_bytes, h, w)
+
+        if mask_255 is None or int((mask_255 > 127).sum()) == 0:
+            mask_255, _ = detect_corner_watermark_mask(bgr, corner=corner, sensitivity=sensitivity)
+
+        if int((mask_255 > 127).sum()) == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Chưa xác định được vùng logo cần xóa. Hãy tô cọ trực tiếp hoặc chọn đúng góc chứa logo!",
+            )
+
+        use_refine = str(refine_mask).lower() in ("1", "true", "yes", "on")
+        res = remove_watermark(bgr, mask_255, mode=mode, refine_mask=use_refine)
+
+        fmt = orig_ext.lstrip(".") if output_format in ("", "auto") else output_format
+        out_bytes, mime, ext = encode_image_bytes(res["result_bgr"], output_format=fmt)
+
+        _cleanup_old_ai_images()
+        out_name = f"clean_ai_{uuid.uuid4().hex[:12]}{ext}"
+        out_path = os.path.join(PROCESSED_DIR, out_name)
+        with open(out_path, "wb") as f:
+            f.write(out_bytes)
+
+        return {
+            "status": "success",
+            "filename": out_name,
+            "result_url": f"/api/ai/image-file/{out_name}",
+            "download_url": f"/api/ai/image-file/{out_name}?download=1",
+            "mime_type": mime,
+            "width": w,
+            "height": h,
+            "file_size": len(out_bytes),
+            "erased_pixels": res["erased_pixels"],
+            "islands": res["islands"],
+            "mode_used": res["mode_used"],
+            "elapsed_ms": res["elapsed_ms"],
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Lỗi xử lý xóa logo ảnh: {str(e)[:200]}")
+
+
+@app.get("/api/ai/image-file/{filename}")
+async def api_get_ai_image_file(filename: str, download: int = 0):
+    safe_name = os.path.basename(filename)
+    if safe_name != filename or not safe_name.startswith("clean_ai_"):
+        raise HTTPException(status_code=403, detail="Tên tệp không hợp lệ")
+    fpath = os.path.join(PROCESSED_DIR, safe_name)
+    if not os.path.exists(fpath):
+        raise HTTPException(status_code=404, detail="Tệp ảnh đã hết hạn hoặc không tồn tại")
+    mime = mimetypes.guess_type(fpath)[0] or "image/png"
+    headers = {"Cache-Control": "no-store"}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="{safe_name}"'
+    return FileResponse(path=fpath, media_type=mime, headers=headers)
 
 
 
