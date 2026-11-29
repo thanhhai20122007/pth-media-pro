@@ -1,4 +1,5 @@
 import os
+import sys
 import time
 import io
 from typing import Any, Dict, List, Optional, Tuple
@@ -8,6 +9,152 @@ import numpy as np
 from PIL import Image, ImageOps
 
 HAS_XPHOTO = hasattr(cv2, "xphoto")
+try:
+    import onnxruntime as ort
+    HAS_ORT = True
+except Exception:
+    ort = None
+    HAS_ORT = False
+
+_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LAMA_MODEL_PATH = os.path.join(_BASE_DIR, "models", "inpainting_lama_2025jan.onnx")
+_LAMA_SESSION = None
+
+
+def _get_system_ram_mb() -> int:
+    try:
+        if sys.platform == "win32":
+            import ctypes, ctypes.wintypes as wt
+            class MEMSTAT(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", wt.DWORD), ("dwMemoryLoad", wt.DWORD),
+                    ("ullTotalPhys", ctypes.c_uint64), ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64), ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64), ("ullAvailVirtual", ctypes.c_uint64),
+                    ("sullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+            ms = MEMSTAT(); ms.dwLength = ctypes.sizeof(ms)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
+            return int(ms.ullTotalPhys // (1024 * 1024))
+        with open("/proc/meminfo", "r") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    # Kiểm tra thêm giới hạn cgroup container nếu chạy Docker Render/Cloud
+                    cg_limit = kb // 1024
+                    for cg_path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+                        if os.path.exists(cg_path):
+                            raw = open(cg_path).read().strip()
+                            if raw.isdigit():
+                                cg_mb = int(raw) // (1024 * 1024)
+                                if 128 <= cg_mb < cg_limit:
+                                    cg_limit = cg_mb
+                    return cg_limit
+    except Exception:
+        pass
+    return 512
+
+
+def has_server_lama() -> bool:
+    """Chỉ chạy LaMa trên server khi có onnxruntime + model sẵn VÀ RAM đủ lớn (>= 1.2GB, tránh OOM trên container 512MB)"""
+    return HAS_ORT and os.path.exists(LAMA_MODEL_PATH) and _get_system_ram_mb() >= 1200
+
+
+def _get_lama_session():
+    global _LAMA_SESSION
+    if _LAMA_SESSION is not None:
+        return _LAMA_SESSION
+    if not has_server_lama():
+        return None
+    ort.set_default_logger_severity(3)
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = 2
+    so.inter_op_num_threads = 1
+    so.enable_cpu_mem_arena = False
+    so.enable_mem_pattern = False
+    _LAMA_SESSION = ort.InferenceSession(LAMA_MODEL_PATH, sess_options=so, providers=["CPUExecutionProvider"])
+    return _LAMA_SESSION
+
+
+def _lama_inpaint_full_res(img_bgr: np.ndarray, mask_255: np.ndarray) -> np.ndarray:
+    """Chạy AI LaMa ONNX trên từng cụm crop 512x512 xung quanh logo, dán lại CHỈ trong vùng mask để giữ 100% độ nét phần ảnh còn lại"""
+    sess = _get_lama_session()
+    if sess is None:
+        raise RuntimeError("Server LaMa không khả dụng")
+
+    h, w = img_bgr.shape[:2]
+    out = img_bgr.copy()
+    islands = _cluster_mask_islands(mask_255, merge_dist=180)
+    in_names = [i.name for i in sess.get_inputs()]
+
+    for sub in islands:
+        ys, xs = np.where(sub > 127)
+        if len(ys) == 0:
+            continue
+        bx0, by0, bx1, by1 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+        bw, bh = bx1 - bx0, by1 - by0
+        # Khung vuông tối thiểu 512px (giữ tỷ lệ 1:1 gốc không bị vỡ khi logo <= 340px)
+        side = max(512, int(max(bw, bh) * 1.65))
+        side = min(side, max(h, w, 512))
+
+        cx, cy = (bx0 + bx1) // 2, (by0 + by1) // 2
+        if w >= side:
+            x0 = max(0, min(w - side, cx - side // 2))
+            x1 = x0 + side
+        else:
+            x0, x1 = 0, w
+        if h >= side:
+            y0 = max(0, min(h - side, cy - side // 2))
+            y1 = y0 + side
+        else:
+            y0, y1 = 0, h
+
+        crop_bgr = out[y0:y1, x0:x1]
+        crop_m = sub[y0:y1, x0:x1]
+        ch, cw = crop_bgr.shape[:2]
+
+        # Nếu ảnh gốc nhỏ hơn 512x512 thì đệm đối xứng (reflect padding), tuyệt đối không làm méo tỷ lệ
+        if ch < 512 or cw < 512:
+            pad_b = max(0, 512 - ch)
+            pad_r = max(0, 512 - cw)
+            sq_bgr = cv2.copyMakeBorder(crop_bgr, 0, pad_b, 0, pad_r, cv2.BORDER_REFLECT_101)
+            sq_m = cv2.copyMakeBorder(crop_m, 0, pad_b, 0, pad_r, cv2.BORDER_CONSTANT, value=0)
+            if sq_bgr.shape[0] != 512 or sq_bgr.shape[1] != 512:
+                sq_bgr = cv2.resize(sq_bgr, (512, 512), interpolation=cv2.INTER_AREA)
+                sq_m = cv2.resize(sq_m, (512, 512), interpolation=cv2.INTER_NEAREST)
+        elif ch != 512 or cw != 512:
+            sq_bgr = cv2.resize(crop_bgr, (512, 512), interpolation=cv2.INTER_AREA)
+            sq_m = cv2.resize(crop_m, (512, 512), interpolation=cv2.INTER_NEAREST)
+        else:
+            sq_bgr, sq_m = crop_bgr, crop_m
+
+        sq_m = cv2.dilate(sq_m, np.ones((3, 3), np.uint8), iterations=1)
+        rgb = cv2.cvtColor(sq_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        img_blob = np.transpose(rgb, (2, 0, 1))[None, ...]
+        msk_blob = (sq_m > 127).astype(np.float32)[None, None, ...]
+
+        pred = sess.run(None, {in_names[0]: img_blob, in_names[1]: msk_blob})[0]
+        res = np.transpose(pred[0], (1, 2, 0))
+        if res.max() <= 1.5:
+            res = res * 255.0
+        res_bgr = cv2.cvtColor(np.clip(res, 0, 255).astype(np.uint8), cv2.COLOR_RGB2BGR)
+
+        if ch < 512 or cw < 512:
+            if crop_bgr.shape[0] <= 512 and crop_bgr.shape[1] <= 512:
+                rec_crop = res_bgr[:ch, :cw]
+            else:
+                rec_crop = cv2.resize(res_bgr, (cw, ch), interpolation=cv2.INTER_LANCZOS4)
+        elif ch != 512 or cw != 512:
+            rec_crop = cv2.resize(res_bgr, (cw, ch), interpolation=cv2.INTER_LANCZOS4)
+        else:
+            rec_crop = res_bgr
+
+        # CHỈ dán đè vào bên trong vùng mask mờ viền 5px — 100% ảnh ngoài mask giữ nguyên từng pixel gốc!
+        feather = cv2.GaussianBlur(cv2.dilate(crop_m, np.ones((3, 3), np.uint8)).astype(np.float32) / 255.0, (7, 7), 0)[..., None]
+        blended = feather * rec_crop.astype(np.float32) + (1.0 - feather) * crop_bgr.astype(np.float32)
+        out[y0:y1, x0:x1] = np.clip(blended, 0, 255).astype(np.uint8)
+
+    return out
 
 
 def decode_image_bytes(raw_bytes: bytes) -> Tuple[np.ndarray, str]:
@@ -85,54 +232,15 @@ def decode_mask_bytes(mask_bytes: bytes, target_h: int, target_w: int) -> np.nda
     return np.where(gray > 40, 255, 0).astype(np.uint8)
 
 
-def _run_scaled_inpaint(
-    roi_bgr: np.ndarray,
-    mask_255: np.ndarray,
-    algo_fn,
-    max_dim: float = 220.0,
-    max_mask_area: float = 3200.0,
-) -> np.ndarray:
-    """Chạy thu gọn tỷ lệ hợp lý nếu vùng ROI/lỗ che quá lớn để bảo đảm tốc độ 2-5s trên CPU yếu Cloud"""
-    rh, rw = roi_bgr.shape[:2]
-    area = max(1, int(cv2.countNonZero(mask_255)))
-    scale = min(1.0, max_dim / max(rh, rw, 1), float(np.sqrt(max_mask_area / area)))
-    if scale >= 0.88:
-        return algo_fn(roi_bgr, mask_255)
-
-    scale = max(scale, 0.42)
-    nh, nw = max(24, int(round(rh * scale))), max(24, int(round(rw * scale)))
-    small_img = cv2.resize(roi_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
-    small_mask = cv2.resize(mask_255, (nw, nh), interpolation=cv2.INTER_NEAREST)
-    small_mask = cv2.dilate(small_mask, np.ones((3, 3), np.uint8), iterations=1)
-    small_out = algo_fn(small_img, small_mask)
-    return cv2.resize(small_out, (rw, rh), interpolation=cv2.INTER_CUBIC)
-
-
 def _fsr_fast_roi(roi_bgr: np.ndarray, mask_255: np.ndarray) -> np.ndarray:
-    """Frequency Selective Reconstruction (FSR_FAST) - tái tạo biên sắc nét không lem màu"""
-    def _fn(im, m):
-        if HAS_XPHOTO:
-            valid_mask = np.where(m > 127, 0, 255).astype(np.uint8)
-            dst = np.empty_like(im)
-            cv2.xphoto.inpaint(im, valid_mask, dst, cv2.xphoto.INPAINT_FSR_FAST)
-            return dst
-        return cv2.inpaint(im, m, 5, cv2.INPAINT_TELEA)
-
-    return _run_scaled_inpaint(roi_bgr, mask_255, _fn, max_dim=240.0, max_mask_area=3600.0)
-
-
-def _shiftmap_roi(roi_bgr: np.ndarray, mask_255: np.ndarray) -> np.ndarray:
-    """Shift-Map Patch Inpainting trong không gian màu Lab - sao chép vân tóc/vải/cảnh thật xung quanh"""
-    def _fn(im, m):
-        if HAS_XPHOTO:
-            valid_mask = np.where(m > 127, 0, 255).astype(np.uint8)
-            lab = cv2.cvtColor(im, cv2.COLOR_BGR2Lab)
-            dst_lab = np.empty_like(lab)
-            cv2.xphoto.inpaint(lab, valid_mask, dst_lab, cv2.xphoto.INPAINT_SHIFTMAP)
-            return cv2.cvtColor(dst_lab, cv2.COLOR_Lab2BGR)
-        return cv2.inpaint(im, m, 7, cv2.INPAINT_NS)
-
-    return _run_scaled_inpaint(roi_bgr, mask_255, _fn, max_dim=210.0, max_mask_area=2800.0)
+    """Frequency Selective Reconstruction (FSR_FAST) giữ nguyên tỷ lệ 1:1 sắc nét, không thu phóng làm vỡ ảnh"""
+    area = int(cv2.countNonZero(mask_255))
+    if HAS_XPHOTO and area <= 18000:
+        valid_mask = np.where(mask_255 > 127, 0, 255).astype(np.uint8)
+        dst = np.empty_like(roi_bgr)
+        cv2.xphoto.inpaint(roi_bgr, valid_mask, dst, cv2.xphoto.INPAINT_FSR_FAST)
+        return dst
+    return cv2.inpaint(roi_bgr, mask_255, 6, cv2.INPAINT_NS)
 
 
 def _hybrid_structure_texture_inpaint(
@@ -141,49 +249,27 @@ def _hybrid_structure_texture_inpaint(
     fsr_cached: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """
-    Kết hợp cấu trúc mượt & biên sắc của FSR_FAST với chi tiết vân ảnh thực từ Shift-Map:
-    - Chỗ nền mịn (da, tường, bầu trời): giữ FSR_FAST thuần để không lệch mảng màu.
-    - Chỗ nhiều vân chi tiết (tóc, thảm, lá, vải): bơm high/mid-frequency texture từ Shift-Map để không bị nhòe.
+    Khôi phục vùng che ở độ phân giải gốc 1:1 (không ShiftMap xé mảng, không thu nhỏ 0.42x gây vỡ ảnh):
+    - Dùng FSR_FAST / Navier-Stokes biên mượt ở độ phân giải gốc.
+    - Bù thêm nhiễu hạt tự nhiên (film grain) khớp với vùng viền xung quanh để bề mặt không bị bệt nhựa.
+    - Dán hòa trộn viền 3px, giữ nguyên 100% điểm ảnh ngoài vùng mask.
     """
     m = (mask_255 > 127).astype(np.uint8) * 255
     fsr = (fsr_cached if fsr_cached is not None else _fsr_fast_roi(roi_bgr, m)).astype(np.float32)
-    area = cv2.countNonZero(m)
-    if area < 45 or not HAS_XPHOTO:
-        return np.clip(fsr, 0, 255).astype(np.uint8)
 
-    # Đánh giá mật độ vân chi tiết xung quanh vùng chọn (khác biệt vùng trơn vs vùng có tóc/vải)
-    ring = cv2.dilate(m, np.ones((21, 21), np.uint8)) - cv2.dilate(m, np.ones((3, 3), np.uint8))
+    ring = cv2.dilate(m, np.ones((19, 19), np.uint8)) - cv2.dilate(m, np.ones((3, 3), np.uint8))
     ring_bool = ring > 127
-    ring_grad = 0.0
     if np.any(ring_bool):
-        roi_gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        ring_lap = np.abs(cv2.Laplacian(roi_gray, cv2.CV_32F))
-        ring_grad = float(np.percentile(ring_lap[ring_bool], 75))
-
-    # Nếu lỗ nhỏ và nền xung quanh trơn mịn, bỏ qua ShiftMap để tiết kiệm >50% CPU
-    if area < 3600 and ring_grad <= 7.5:
-        feather = cv2.GaussianBlur((m > 127).astype(np.float32), (5, 5), 0)[..., None]
-        out = feather * np.clip(fsr, 0, 255) + (1.0 - feather) * roi_bgr.astype(np.float32)
-        return np.clip(out, 0, 255).astype(np.uint8)
-
-    sm = _shiftmap_roi(roi_bgr, m).astype(np.float32)
-    sm_low = cv2.GaussianBlur(sm, (15, 15), 0)
-    sm_high = sm - sm_low
-
-    sm_gray = cv2.cvtColor(np.clip(sm, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
-    grad_energy = cv2.GaussianBlur(np.abs(cv2.Laplacian(sm_gray, cv2.CV_32F)), (11, 11), 0)
-    tex_w = np.clip((grad_energy - 2.5) / 8.5, 0.0, 1.0)[..., None]
-
-    if area >= 4200:
-        fsr_low = cv2.GaussianBlur(fsr, (21, 21), 0)
-        sm_mid = cv2.GaussianBlur(sm, (5, 5), 0) - sm_low
-        struct_blend = (0.35 * fsr_low + 0.65 * sm_low) * tex_w + fsr_low * (1.0 - tex_w)
-        fused = struct_blend + tex_w * sm_mid + np.clip(sm_high * (0.25 + 0.70 * tex_w), -55, 55)
-    else:
-        fused = fsr + np.clip(sm_high * (0.18 + 0.45 * tex_w), -28, 28)
+        ring_f = roi_bgr.astype(np.float32)
+        ring_hf = ring_f - cv2.GaussianBlur(ring_f, (5, 5), 0)
+        noise_std = float(np.clip(np.median(np.abs(ring_hf[ring_bool])) * 1.15, 0.0, 5.5))
+        if noise_std > 0.8:
+            rng = np.random.default_rng(42)
+            grain = rng.normal(0.0, noise_std, size=fsr.shape).astype(np.float32)
+            fsr = fsr + grain
 
     feather = cv2.GaussianBlur((m > 127).astype(np.float32), (5, 5), 0)[..., None]
-    out = feather * np.clip(fused, 0, 255) + (1.0 - feather) * roi_bgr.astype(np.float32)
+    out = feather * np.clip(fsr, 0, 255) + (1.0 - feather) * roi_bgr.astype(np.float32)
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
@@ -636,6 +722,20 @@ def remove_watermark(
         }
 
     h, w = img_bgr.shape[:2]
+    # Nếu chạy trên máy có đủ RAM + mô hình AI LaMa và không ép riêng chế độ nhanh/mờ -> dùng AI LaMa giữ nguyên ảnh gốc!
+    if mode in ("auto", "solid", "ai_lama") and has_server_lama():
+        out = _lama_inpaint_full_res(img_bgr, work_mask)
+        islands_cnt = len(_cluster_mask_islands(work_mask, merge_dist=180))
+        elapsed_ms = int((time.time() - t0) * 1000)
+        return {
+            "result_bgr": out,
+            "final_mask": work_mask,
+            "erased_pixels": erased_total,
+            "islands": islands_cnt,
+            "mode_used": "server_lama_ai",
+            "elapsed_ms": elapsed_ms,
+        }
+
     out = img_bgr.copy()
     islands = _cluster_mask_islands(work_mask, merge_dist=64)
     modes_used: List[str] = []
@@ -648,7 +748,7 @@ def remove_watermark(
         x0, x1 = max(0, int(xs.min()) - padding_px), min(w, int(xs.max()) + padding_px + 1)
 
         roi = out[y0:y1, x0:x1].copy()
-        rmask = cv2.dilate(sub_mask[y0:y1, x0:x1], np.ones((5, 5), np.uint8), iterations=1)
+        rmask = cv2.dilate(sub_mask[y0:y1, x0:x1], np.ones((3, 3), np.uint8), iterations=1)
         res_roi, used = _erase_single_roi(roi, rmask, mode=mode)
         out[y0:y1, x0:x1] = res_roi
         modes_used.append(used)

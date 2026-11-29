@@ -5,6 +5,7 @@ data/*.db*
 data/*.txt
 !data/cookies.txt
 profiles/
+models/
 __pycache__/
 *.pyc
 *.pyo

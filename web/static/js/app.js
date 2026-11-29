@@ -1588,6 +1588,7 @@ let aiWmState = {
     file: null,
     origUrl: null,
     resultUrl: null,
+    resultBlobUrl: null,
     resultFilename: null,
     tool: 'brush',      // 'brush' | 'box' | 'eraser'
     drawing: false,
@@ -1597,12 +1598,28 @@ let aiWmState = {
     lastY: 0,
     boxSnapshot: null,
     history: [],        // Array of ImageData (max 12)
-    eventsBound: false
+    eventsBound: false,
+    serverLama: null,
+    lamaModelUrl: 'https://huggingface.co/opencv/inpainting_lama/resolve/main/inpainting_lama_2025jan.onnx',
+    lamaSession: null,
+    ortPromise: null
 };
 
-function openAiWmModal() {
+async function openAiWmModal() {
     openModal('aiWmModal');
     bindAiWmEventsOnce();
+    if (aiWmState.serverLama === null) {
+        try {
+            const res = await fetch('/api/ai/watermark-capabilities');
+            if (res.ok) {
+                const cap = await res.json();
+                aiWmState.serverLama = !!cap.server_lama;
+                if (cap.lama_model_url) aiWmState.lamaModelUrl = cap.lama_model_url;
+            }
+        } catch (_) {
+            aiWmState.serverLama = false;
+        }
+    }
 }
 
 function bindAiWmEventsOnce() {
@@ -1748,9 +1765,11 @@ function resetAiWmUpload() {
     const inp = document.getElementById('aiWmFileInput');
     if (inp) inp.value = '';
     if (aiWmState.origUrl) URL.revokeObjectURL(aiWmState.origUrl);
+    if (aiWmState.resultBlobUrl) URL.revokeObjectURL(aiWmState.resultBlobUrl);
     aiWmState.file = null;
     aiWmState.origUrl = null;
     aiWmState.resultUrl = null;
+    aiWmState.resultBlobUrl = null;
     aiWmState.history = [];
     document.getElementById('aiWmDropZone')?.classList.remove('hidden');
     document.getElementById('aiWmWorkspace')?.classList.add('hidden');
@@ -1941,48 +1960,424 @@ async function detectAiWmCorner(corner) {
     }
 }
 
+function showAiWmProgress(visible, text = '', pct = 0) {
+    const wrap = document.getElementById('aiWmProgressWrap');
+    const txtEl = document.getElementById('aiWmProgressText');
+    const pctEl = document.getElementById('aiWmProgressPct');
+    const barEl = document.getElementById('aiWmProgressBar');
+    if (!wrap) return;
+    wrap.classList.toggle('hidden', !visible);
+    if (txtEl && text) txtEl.textContent = text;
+    const p = Math.max(0, Math.min(100, Math.round(pct)));
+    if (pctEl) pctEl.textContent = `${p}%`;
+    if (barEl) barEl.style.width = `${p}%`;
+}
+
+function ensureOrtWebLoaded() {
+    if (window.ort) return Promise.resolve(window.ort);
+    if (aiWmState.ortPromise) return aiWmState.ortPromise;
+    aiWmState.ortPromise = new Promise((resolve, reject) => {
+        const sc = document.createElement('script');
+        sc.src = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.wasm.min.js';
+        sc.async = true;
+        sc.onload = () => {
+            if (window.ort) {
+                window.ort.env.wasm.wasmPaths = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/';
+                window.ort.env.wasm.numThreads = 1;
+                resolve(window.ort);
+            } else {
+                reject(new Error('Không thể khởi tạo onnxruntime-web'));
+            }
+        };
+        sc.onerror = () => reject(new Error('Không tải được thư viện AI trình duyệt'));
+        document.head.appendChild(sc);
+    });
+    return aiWmState.ortPromise;
+}
+
+async function getBrowserLamaSession() {
+    if (aiWmState.lamaSession) return aiWmState.lamaSession;
+    showAiWmProgress(true, '🧠 Đang nạp thư viện AI LaMa...', 5);
+    const ort = await ensureOrtWebLoaded();
+
+    const modelUrl = aiWmState.lamaModelUrl;
+    let modelBuf = null;
+
+    if ('caches' in window) {
+        try {
+            const cache = await caches.open('pth-lama-onnx-v1');
+            const hit = await cache.match(modelUrl);
+            if (hit) {
+                showAiWmProgress(true, '⚡ Đang mở mô hình AI LaMa từ bộ nhớ đệm trình duyệt...', 65);
+                modelBuf = await hit.arrayBuffer();
+            }
+        } catch (_) {}
+    }
+
+    if (!modelBuf) {
+        const resp = await fetch(modelUrl, { mode: 'cors' });
+        if (!resp.ok) throw new Error(`Tải mô hình AI thất bại (HTTP ${resp.status})`);
+
+        const total = parseInt(resp.headers.get('content-length') || '0', 10) || 92591623;
+        if (resp.body && resp.body.getReader) {
+            const reader = resp.body.getReader();
+            const chunks = [];
+            let received = 0;
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                chunks.push(value);
+                received += value.byteLength;
+                const pct = Math.min(82, 10 + (received / total) * 72);
+                const mbDone = (received / (1024 * 1024)).toFixed(1);
+                const mbAll = (total / (1024 * 1024)).toFixed(0);
+                showAiWmProgress(true, `📥 Tải AI LaMa (chỉ tải 1 lần đầu: ${mbDone}/${mbAll} MB)...`, pct);
+            }
+            const merged = new Uint8Array(received);
+            let off = 0;
+            for (const c of chunks) {
+                merged.set(c, off);
+                off += c.byteLength;
+            }
+            modelBuf = merged.buffer;
+        } else {
+            modelBuf = await resp.arrayBuffer();
+        }
+
+        if ('caches' in window) {
+            try {
+                const cache = await caches.open('pth-lama-onnx-v1');
+                await cache.put(modelUrl, new Response(modelBuf.slice(0), { headers: { 'Content-Type': 'application/octet-stream' } }));
+            } catch (_) {}
+        }
+    }
+
+    showAiWmProgress(true, '⚙️ Đang khởi động mạng nơ-ron LaMa (lần đầu ~3s)...', 88);
+    aiWmState.lamaSession = await ort.InferenceSession.create(new Uint8Array(modelBuf), {
+        executionProviders: ['wasm'],
+        graphOptimizationLevel: 'all'
+    });
+    return aiWmState.lamaSession;
+}
+
+function clusterBrowserMaskIslands(maskCanvas) {
+    const W = maskCanvas.width, H = maskCanvas.height;
+    const step = 4;
+    const gw = Math.ceil(W / step), gh = Math.ceil(H / step);
+    const data = maskCanvas.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, W, H).data;
+    const grid = new Uint8Array(gw * gh);
+    let any = false;
+    for (let gy = 0; gy < gh; gy++) {
+        const y = Math.min(H - 1, gy * step);
+        for (let gx = 0; gx < gw; gx++) {
+            const x = Math.min(W - 1, gx * step);
+            if (data[(y * W + x) * 4 + 3] > 35) {
+                grid[gy * gw + gx] = 1;
+                any = true;
+            }
+        }
+    }
+    if (!any) return [];
+
+    // Gom nhóm các vùng logo cách nhau <= 140px để xử lý từng góc ở độ nét tối đa
+    const visited = new Uint8Array(gw * gh);
+    const mergeRadius = Math.ceil(140 / step);
+    const boxes = [];
+    for (let i = 0; i < gw * gh; i++) {
+        if (!grid[i] || visited[i]) continue;
+        const queue = [i];
+        visited[i] = 1;
+        let minX = gw, maxX = 0, minY = gh, maxY = 0;
+        while (queue.length) {
+            const cur = queue.pop();
+            const cx = cur % gw, cy = (cur / gw) | 0;
+            if (cx < minX) minX = cx;
+            if (cx > maxX) maxX = cx;
+            if (cy < minY) minY = cy;
+            if (cy > maxY) maxY = cy;
+            // Tìm lân cận trong phạm vi mergeRadius
+            const yLo = Math.max(0, cy - mergeRadius), yHi = Math.min(gh - 1, cy + mergeRadius);
+            const xLo = Math.max(0, cx - mergeRadius), xHi = Math.min(gw - 1, cx + mergeRadius);
+            for (let ny = yLo; ny <= yHi; ny++) {
+                const rowOff = ny * gw;
+                for (let nx = xLo; nx <= xHi; nx++) {
+                    const idx = rowOff + nx;
+                    if (grid[idx] && !visited[idx]) {
+                        visited[idx] = 1;
+                        queue.push(idx);
+                    }
+                }
+            }
+        }
+        boxes.push({
+            x0: Math.max(0, minX * step - 4),
+            y0: Math.max(0, minY * step - 4),
+            x1: Math.min(W, (maxX + 1) * step + 4),
+            y1: Math.min(H, (maxY + 1) * step + 4)
+        });
+    }
+    return boxes;
+}
+
+async function runBrowserLamaInpaint(baseCanvas, maskCanvas) {
+    const sess = await getBrowserLamaSession();
+    const ort = window.ort;
+    const W = baseCanvas.width, H = baseCanvas.height;
+    const islands = clusterBrowserMaskIslands(maskCanvas);
+    if (!islands.length) throw new Error('Vùng chọn logo bị trống');
+
+    const workCanvas = document.createElement('canvas');
+    workCanvas.width = W;
+    workCanvas.height = H;
+    const workCtx = workCanvas.getContext('2d');
+    workCtx.drawImage(baseCanvas, 0, 0);
+
+    const sqImg = document.createElement('canvas');
+    sqImg.width = 512; sqImg.height = 512;
+    const sqImgCtx = sqImg.getContext('2d', { willReadFrequently: true });
+
+    const sqMsk = document.createElement('canvas');
+    sqMsk.width = 512; sqMsk.height = 512;
+    const sqMskCtx = sqMsk.getContext('2d', { willReadFrequently: true });
+
+    const predCanvas = document.createElement('canvas');
+    predCanvas.width = 512; predCanvas.height = 512;
+    const predCtx = predCanvas.getContext('2d');
+
+    const inImgName = sess.inputNames[0];
+    const inMskName = sess.inputNames[1];
+    const outName = sess.outputNames[0];
+
+    for (let idx = 0; idx < islands.length; idx++) {
+        const isl = islands[idx];
+        showAiWmProgress(true, `✨ AI LaMa đang khôi phục vùng logo (${idx + 1}/${islands.length})...`, 90 + Math.round((idx / islands.length) * 8));
+
+        const bw = isl.x1 - isl.x0, bh = isl.y1 - isl.y0;
+        const side = Math.max(512, Math.min(Math.max(W, H), Math.ceil(Math.max(bw, bh) * 1.7)));
+        const cx = Math.round((isl.x0 + isl.x1) / 2), cy = Math.round((isl.y0 + isl.y1) / 2);
+
+        const cw = Math.min(side, W);
+        const ch = Math.min(side, H);
+        const x0 = W >= cw ? Math.max(0, Math.min(W - cw, cx - Math.floor(cw / 2))) : 0;
+        const y0 = H >= ch ? Math.max(0, Math.min(H - ch, cy - Math.floor(ch / 2))) : 0;
+
+        // Vẽ vùng cắt lên 512x512 (giữ tỷ lệ đồng nhất, đệm biên mượt nếu ảnh < 512px)
+        sqImgCtx.clearRect(0, 0, 512, 512);
+        sqMskCtx.clearRect(0, 0, 512, 512);
+        const fitW = (cw < 512 && ch <= 512) ? cw : 512;
+        const fitH = (ch < 512 && cw <= 512) ? ch : 512;
+        if (fitW < 512 || fitH < 512) {
+            // Đệm biên bằng ảnh lặp cạnh để AI hiểu ngữ cảnh viền không bị đen
+            sqImgCtx.drawImage(workCanvas, x0, y0, cw, ch, 0, 0, 512, 512);
+            sqImgCtx.drawImage(workCanvas, x0, y0, cw, ch, 0, 0, cw, ch);
+        } else {
+            sqImgCtx.drawImage(workCanvas, x0, y0, cw, ch, 0, 0, 512, 512);
+        }
+        // Giãn nhẹ mask 1.5px khi đưa vào AI để nuốt sạch viền chống răng cưa của logo đậm
+        sqMskCtx.filter = 'blur(1.2px)';
+        sqMskCtx.drawImage(maskCanvas, x0, y0, cw, ch, 0, 0, fitW, fitH);
+        sqMskCtx.filter = 'none';
+
+        const imgData = sqImgCtx.getImageData(0, 0, 512, 512).data;
+        const mskData = sqMskCtx.getImageData(0, 0, 512, 512).data;
+
+        const imgFloat = new Float32Array(3 * 512 * 512);
+        const mskFloat = new Float32Array(512 * 512);
+        const plane = 512 * 512;
+        for (let p = 0; p < plane; p++) {
+            const p4 = p * 4;
+            imgFloat[p] = imgData[p4] / 255.0;
+            imgFloat[plane + p] = imgData[p4 + 1] / 255.0;
+            imgFloat[2 * plane + p] = imgData[p4 + 2] / 255.0;
+            mskFloat[p] = mskData[p4 + 3] > 18 ? 1.0 : 0.0;
+        }
+
+        const outMap = await sess.run({
+            [inImgName]: new ort.Tensor('float32', imgFloat, [1, 3, 512, 512]),
+            [inMskName]: new ort.Tensor('float32', mskFloat, [1, 1, 512, 512])
+        });
+        const outTensor = outMap[outName].data;
+        let peak = 0;
+        for (let i = 0; i < 4096 && i < outTensor.length; i += 17) {
+            if (outTensor[i] > peak) peak = outTensor[i];
+        }
+        const scaleOut = peak <= 1.5 ? 255.0 : 1.0;
+
+        const outImgData = predCtx.createImageData(512, 512);
+        const od = outImgData.data;
+        for (let p = 0; p < plane; p++) {
+            const p4 = p * 4;
+            od[p4] = Math.max(0, Math.min(255, Math.round(outTensor[p] * scaleOut)));
+            od[p4 + 1] = Math.max(0, Math.min(255, Math.round(outTensor[plane + p] * scaleOut)));
+            od[p4 + 2] = Math.max(0, Math.min(255, Math.round(outTensor[2 * plane + p] * scaleOut)));
+            od[p4 + 3] = 255;
+        }
+        predCtx.putImageData(outImgData, 0, 0);
+
+        // CHỈ dán kết quả AI vào đúng vùng mask đã tô (làm mềm viền 2px), toàn bộ phần ảnh gốc còn lại GIỮ NGUYÊN 100%!
+        const roiPatch = document.createElement('canvas');
+        roiPatch.width = cw; roiPatch.height = ch;
+        const rpCtx = roiPatch.getContext('2d');
+        rpCtx.imageSmoothingEnabled = true;
+        rpCtx.imageSmoothingQuality = 'high';
+        rpCtx.drawImage(predCanvas, 0, 0, fitW, fitH, 0, 0, cw, ch);
+
+        const maskFeather = document.createElement('canvas');
+        maskFeather.width = cw; maskFeather.height = ch;
+        const mfCtx = maskFeather.getContext('2d');
+        mfCtx.filter = 'blur(3.5px)';
+        mfCtx.drawImage(maskCanvas, x0, y0, cw, ch, 0, 0, cw, ch);
+        mfCtx.filter = 'none';
+
+        rpCtx.globalCompositeOperation = 'destination-in';
+        rpCtx.drawImage(maskFeather, 0, 0);
+        rpCtx.globalCompositeOperation = 'source-over';
+
+        workCtx.drawImage(roiPatch, x0, y0);
+    }
+
+    const outType = (aiWmState.file?.type === 'image/jpeg') ? 'image/jpeg' : (aiWmState.file?.type === 'image/webp' ? 'image/webp' : 'image/png');
+    const outExt = outType === 'image/jpeg' ? 'jpg' : (outType === 'image/webp' ? 'webp' : 'png');
+    const outBlob = await new Promise((resolve) => workCanvas.toBlob(resolve, outType, 0.96));
+    return { blob: outBlob, filename: `clean_ai_${Date.now()}.${outExt}`, elapsedMs: 0 };
+}
+
 async function submitAiWatermarkRemove() {
     if (!aiWmState.file) {
         showToast('Vui lòng chọn ảnh cần xóa logo!', 'warning');
         return;
     }
 
+    const baseCanvas = document.getElementById('aiWmBaseCanvas');
     const maskCanvas = document.getElementById('aiWmMaskCanvas');
     const mode = document.getElementById('aiWmModeSelect')?.value || 'auto';
     const refineMask = document.getElementById('aiWmRefineMask')?.checked ? 'true' : 'false';
-    const hasDrawnMask = maskCanvas && maskCanvasHasPixels(maskCanvas);
+    let hasDrawnMask = maskCanvas && maskCanvasHasPixels(maskCanvas);
 
     const btn = document.getElementById('btnAiWmProcess');
     if (btn) {
         btn.disabled = true;
-        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>Đang khôi phục ảnh...</span>`;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>Đang xử lý...</span>`;
     }
 
+    const tStart = performance.now();
     try {
-        const fd = new FormData();
-        fd.append('file', aiWmState.file);
-        fd.append('corner', 'auto');
-        fd.append('mode', mode);
-        fd.append('refine_mask', refineMask);
-        fd.append('sensitivity', 'medium');
-        fd.append('output_format', 'auto');
-
-        if (hasDrawnMask) {
-            const maskBlob = await new Promise((resolve) => maskCanvas.toBlob(resolve, 'image/png'));
-            if (maskBlob) fd.append('mask', maskBlob, 'mask.png');
+        // Nếu người dùng chưa tô mask thủ công, tự động dò góc trước để có vùng khoanh chính xác
+        if (!hasDrawnMask) {
+            showAiWmProgress(true, '🔍 Đang dò tìm chính xác vị trí logo...', 8);
+            const detFd = new FormData();
+            detFd.append('file', aiWmState.file);
+            detFd.append('corner', 'auto');
+            detFd.append('sensitivity', 'medium');
+            const detRes = await fetch('/api/ai/watermark-detect', { method: 'POST', body: detFd });
+            const detData = await detRes.json();
+            if (!detRes.ok || !detData.detected_pixels || !detData.mask_data_url) {
+                showAiWmProgress(false);
+                showToast('Chưa tự nhận diện được logo — hãy dùng Cọ Tô hoặc Khoanh Khung trực tiếp vào logo!', 'warning');
+                return;
+            }
+            await new Promise((resolve) => {
+                const mImg = new Image();
+                mImg.onload = () => {
+                    const ctx = maskCanvas.getContext('2d');
+                    ctx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+                    ctx.drawImage(mImg, 0, 0, maskCanvas.width, maskCanvas.height);
+                    resolve();
+                };
+                mImg.onerror = resolve;
+                mImg.src = detData.mask_data_url;
+            });
+            hasDrawnMask = true;
         }
 
-        const res = await fetch('/api/ai/watermark-remove', { method: 'POST', body: fd });
-        const data = await res.json();
-        if (!res.ok) {
-            showToast(data.detail || 'Không thể xóa logo ảnh này', 'error');
-            return;
+        // Nhánh 1: AI LaMa WASM ngay trên trình duyệt (chạy khi chọn Auto và Server không tự gánh LaMa)
+        let usedBrowserLama = false;
+        let finalResultUrl = null;
+        let finalDownloadUrl = null;
+        let finalFilename = 'clean_ai.png';
+        let modeDesc = '';
+        let elapsedMs = 0;
+
+        if (mode === 'auto' && !aiWmState.serverLama) {
+            try {
+                // Nếu bật Tách nét thông minh từ khung kéo tay -> nhờ Server tách gọn nét chữ trước khi đưa vào AI LaMa
+                if (refineMask === 'true') {
+                    const roughBlob = await new Promise((resolve) => maskCanvas.toBlob(resolve, 'image/png'));
+                    if (roughBlob) {
+                        const tFd = new FormData();
+                        tFd.append('file', aiWmState.file);
+                        tFd.append('mask', roughBlob, 'rough.png');
+                        tFd.append('tighten', 'true');
+                        const tRes = await fetch('/api/ai/watermark-detect', { method: 'POST', body: tFd });
+                        if (tRes.ok) {
+                            const tData = await tRes.json();
+                            if (tData.detected_pixels > 0 && tData.mask_data_url) {
+                                await new Promise((resolve) => {
+                                    const mImg = new Image();
+                                    mImg.onload = () => {
+                                        const ctx = maskCanvas.getContext('2d');
+                                        ctx.clearRect(0, 0, maskCanvas.width, maskCanvas.height);
+                                        ctx.drawImage(mImg, 0, 0, maskCanvas.width, maskCanvas.height);
+                                        resolve();
+                                    };
+                                    mImg.onerror = resolve;
+                                    mImg.src = tData.mask_data_url;
+                                });
+                            }
+                        }
+                    }
+                }
+
+                const lamaRes = await runBrowserLamaInpaint(baseCanvas, maskCanvas);
+                if (aiWmState.resultBlobUrl) URL.revokeObjectURL(aiWmState.resultBlobUrl);
+                aiWmState.resultBlobUrl = URL.createObjectURL(lamaRes.blob);
+                finalResultUrl = aiWmState.resultBlobUrl;
+                finalDownloadUrl = aiWmState.resultBlobUrl;
+                finalFilename = lamaRes.filename;
+                modeDesc = 'AI LaMa Siêu Nét (Giữ nguyên ảnh gốc)';
+                elapsedMs = Math.round(performance.now() - tStart);
+                usedBrowserLama = true;
+            } catch (wasmErr) {
+                console.warn('Browser LaMa fallback sang Server:', wasmErr);
+            }
         }
 
-        aiWmState.resultUrl = `${data.result_url}?t=${Date.now()}`;
-        aiWmState.resultFilename = data.filename || 'clean_ai.png';
+        // Nhánh 2: Chạy qua Backend Server (Server LaMa trên PC, hoặc Logo Mờ Reverse Alpha, hoặc Fallback 1:1 sạch)
+        if (!usedBrowserLama) {
+            showAiWmProgress(true, '⚙️ Đang xử lý ảnh trên máy chủ...', 60);
+            const fd = new FormData();
+            fd.append('file', aiWmState.file);
+            fd.append('corner', 'auto');
+            fd.append('mode', mode === 'fast_server' ? 'solid' : mode);
+            fd.append('refine_mask', refineMask);
+            fd.append('sensitivity', 'medium');
+            fd.append('output_format', 'auto');
 
-        // Đợi tải xong ảnh kết quả rồi mới mở khung xem trước để không bị chớp trắng
+            if (hasDrawnMask) {
+                const maskBlob = await new Promise((resolve) => maskCanvas.toBlob(resolve, 'image/png'));
+                if (maskBlob) fd.append('mask', maskBlob, 'mask.png');
+            }
+
+            const res = await fetch('/api/ai/watermark-remove', { method: 'POST', body: fd });
+            const data = await res.json();
+            if (!res.ok) {
+                showToast(data.detail || 'Không thể xóa logo ảnh này', 'error');
+                return;
+            }
+
+            finalResultUrl = `${data.result_url}?t=${Date.now()}`;
+            finalDownloadUrl = data.download_url;
+            finalFilename = data.filename || 'clean_ai.png';
+            elapsedMs = data.elapsed_ms || Math.round(performance.now() - tStart);
+            modeDesc = (data.mode_used || '').includes('lama')
+                ? 'AI LaMa Siêu Nét'
+                : ((data.mode_used || '').includes('deblend') ? 'Giải ngược Alpha giữ nền thật' : 'Khôi phục 1:1 FSR');
+        }
+
+        showAiWmProgress(true, '✅ Hoàn tất! Đang hiển thị xem trước...', 100);
+        aiWmState.resultUrl = finalResultUrl;
+        aiWmState.resultFilename = finalFilename;
+
         await new Promise((resolve) => {
             const pre = new Image();
             pre.onload = resolve;
@@ -2015,22 +2410,20 @@ async function submitAiWatermarkRemove() {
 
         const dlLink = document.getElementById('aiWmDownloadLink');
         if (dlLink) {
-            dlLink.href = data.download_url;
+            dlLink.href = finalDownloadUrl;
             dlLink.setAttribute('download', aiWmState.resultFilename);
             dlLink.classList.remove('hidden');
         }
 
-        const modeDesc = (data.mode_used || '').includes('deblend')
-            ? 'Giải ngược Alpha giữ nền thật'
-            : 'Tái tạo vân Shift-Map + FSR';
         const badge = document.getElementById('aiWmResultBadge');
         if (badge) {
-            badge.textContent = `✅ Đã xóa logo (${modeDesc} • ${(data.elapsed_ms / 1000).toFixed(2)}s) — Xem trước bên dưới trước khi tải!`;
+            badge.textContent = `✅ Đã xóa logo (${modeDesc} • ${(elapsedMs / 1000).toFixed(2)}s) — Xem trước bên dưới trước khi tải!`;
         }
-        showToast('✨ Đã xóa sạch logo! Bạn có thể xem trước hoặc nhấn giữ so sánh trước khi tải.', 'success');
+        showToast('✨ Đã xóa sạch logo và giữ nguyên độ nét ảnh gốc!', 'success');
     } catch (e) {
-        showToast('Lỗi mạng khi xử lý ảnh', 'error');
+        showToast('Lỗi xử lý ảnh: ' + (e.message || 'Không xác định'), 'error');
     } finally {
+        setTimeout(() => showAiWmProgress(false), 600);
         if (btn) {
             btn.disabled = false;
             btn.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles"></i><span>Xóa Logo &amp; Xem Trước</span>`;

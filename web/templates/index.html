@@ -1211,10 +1211,21 @@
                             <span class="text-[11px] text-slate-200 font-semibold">Tách nét thông minh</span>
                         </label>
                         <select id="aiWmModeSelect" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white font-semibold text-[11px] focus:outline-none focus:border-fuchsia-500">
-                            <option value="auto" selected>🤖 Tự nhận Mờ / Đậm (Khuyên dùng)</option>
-                            <option value="faint">💧 Logo Mờ (Gemini / Chữ mờ - giữ nền thật)</option>
-                            <option value="solid">🧱 Logo Đậm / Khối Kín (Ovlab - tái tạo vân)</option>
+                            <option value="auto" selected>🤖 AI LaMa Siêu Nét — Xóa Mờ &amp; Đậm không vỡ ảnh</option>
+                            <option value="faint">💧 Logo Mờ Nhanh — Khử mờ giữ pixel gốc (0.3s)</option>
+                            <option value="fast_server">⚡ Server Nhanh — Không tải mô hình AI</option>
                         </select>
+                    </div>
+                </div>
+
+                <!-- AI LaMa Progress Bar (shown when downloading/running WASM model) -->
+                <div id="aiWmProgressWrap" class="hidden p-2.5 rounded-xl bg-indigo-950/60 border border-indigo-500/40 space-y-1.5 text-xs">
+                    <div class="flex items-center justify-between">
+                        <span id="aiWmProgressText" class="text-indigo-200 font-semibold">🧠 Đang chuẩn bị AI LaMa...</span>
+                        <span id="aiWmProgressPct" class="font-mono text-indigo-300 font-bold">0%</span>
+                    </div>
+                    <div class="w-full h-2 bg-slate-900 rounded-full overflow-hidden">
+                        <div id="aiWmProgressBar" class="h-full bg-gradient-to-r from-fuchsia-500 to-cyan-400 transition-all duration-200" style="width: 0%;"></div>
                     </div>
                 </div>
 

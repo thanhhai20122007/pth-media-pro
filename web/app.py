@@ -105,7 +105,7 @@ def get_build_id() -> str:
 
 
 SERVER_BUILD_ID = get_build_id()
-APP_VERSION = "V3.2 ULTRA"
+APP_VERSION = "V3.3 ULTRA"
 
 
 @app.middleware("http")
@@ -923,17 +923,30 @@ def _cleanup_old_ai_images(max_age_sec: int = 7200):
         pass
 
 
+@app.get("/api/ai/watermark-capabilities")
+async def api_ai_watermark_capabilities():
+    from core.watermark_remover import has_server_lama
+    return {
+        "server_lama": has_server_lama(),
+        "lama_model_url": "https://huggingface.co/opencv/inpainting_lama/resolve/main/inpainting_lama_2025jan.onnx",
+    }
+
+
 @app.post("/api/ai/watermark-detect")
 async def api_ai_watermark_detect(
     file: UploadFile = File(...),
+    mask: Optional[UploadFile] = File(None),
     corner: str = Form("auto"),
     sensitivity: str = Form("medium"),
+    tighten: str = Form("false"),
 ):
-    """Tự động dò tìm logo/watermark AI ở góc ảnh (Gemini, Ovlab, Kling, ChatGPT...) và trả về mask overlay"""
+    """Tự động dò tìm logo/watermark AI ở góc ảnh (Gemini, Ovlab, Kling...) hoặc tách gọn nét từ vùng khung kéo tay"""
     from core.watermark_remover import (
         decode_image_bytes,
+        decode_mask_bytes,
         detect_corner_watermark_mask,
         mask_to_overlay_png_bytes,
+        tighten_selection_mask,
     )
 
     raw = await file.read()
@@ -942,6 +955,25 @@ async def api_ai_watermark_detect(
 
     try:
         bgr, _ = decode_image_bytes(raw)
+        h, w = bgr.shape[:2]
+
+        if mask is not None and str(tighten).lower() in ("1", "true", "yes"):
+            m_bytes = await mask.read()
+            if m_bytes:
+                rough_m = decode_mask_bytes(m_bytes, h, w)
+                tight_m = tighten_selection_mask(bgr, rough_m, sensitivity=sensitivity)
+                overlay_png = mask_to_overlay_png_bytes(tight_m)
+                mask_b64 = "data:image/png;base64," + base64.b64encode(overlay_png).decode("ascii")
+                return {
+                    "status": "success",
+                    "best_corner": corner,
+                    "detected_pixels": int((tight_m > 127).sum()),
+                    "estimated_type": "solid",
+                    "width": w,
+                    "height": h,
+                    "mask_data_url": mask_b64,
+                }
+
         mask_255, meta = detect_corner_watermark_mask(bgr, corner=corner, sensitivity=sensitivity)
         overlay_png = mask_to_overlay_png_bytes(mask_255)
         mask_b64 = "data:image/png;base64," + base64.b64encode(overlay_png).decode("ascii")
