@@ -103,7 +103,7 @@ def get_build_id() -> str:
 
 
 SERVER_BUILD_ID = get_build_id()
-APP_VERSION = "V2.8 PRO"
+APP_VERSION = "V3.0 ULTRA"
 
 
 @app.middleware("http")
@@ -343,6 +343,108 @@ async def api_debug_test_yt(url: str = "https://youtu.be/_Mzf9MvmGxM", client: s
         }
     except Exception as e:
         return {"error": str(e)}
+
+
+@app.get("/api/debug/test-bypass")
+async def api_debug_test_bypass(
+    yt_url: str = "https://youtube.com/shorts/znae4q9rAdU",
+    fb_url: str = "https://www.facebook.com/watch/?v=10153231379946729"
+):
+    """Kiểm tra trực tiếp các engine tải không cần Cookie từ hạ tầng hiện tại (Cloud/Local)"""
+    from curl_cffi import requests as creq
+
+    results = {}
+    vid_m = re.search(r'(?:v=|shorts/|youtu\.be/|embed/)([A-Za-z0-9_-]{11})', yt_url)
+    vid = vid_m.group(1) if vid_m else "znae4q9rAdU"
+
+    # 1. Clipto YouTube API
+    try:
+        r = creq.post(
+            "https://www.clipto.com/api/youtube",
+            json={"url": yt_url},
+            headers={"Origin": "https://www.clipto.com", "Referer": "https://www.clipto.com/"},
+            impersonate="chrome124",
+            timeout=12,
+        )
+        d = r.json() if r.status_code == 200 else {}
+        results["clipto"] = {
+            "status": r.status_code,
+            "success": d.get("success"),
+            "medias": len(d.get("medias") or []),
+            "title": (d.get("title") or "")[:60],
+        }
+    except Exception as e:
+        results["clipto"] = {"error": str(e)[:120]}
+
+    # 2. Invidious proxy stream check
+    try:
+        r = creq.get(f"https://yt.chocolatemoo53.com/api/v1/videos/{vid}", impersonate="chrome124", timeout=12)
+        d = r.json() if r.status_code == 200 else {}
+        stream_status = None
+        if r.status_code == 200:
+            fmts = (d.get("formatStreams") or []) + (d.get("adaptiveFormats") or [])
+            probe_itag = fmts[0].get("itag") if fmts else "18"
+            sr = creq.get(
+                f"https://yt.chocolatemoo53.com/latest_version?id={vid}&itag={probe_itag}&local=true",
+                impersonate="chrome124",
+                stream=True,
+                timeout=12,
+            )
+            stream_status = sr.status_code
+            sr.close()
+        results["invidious"] = {
+            "status": r.status_code,
+            "formats": len(d.get("formatStreams") or []) + len(d.get("adaptiveFormats") or []),
+            "stream_status": stream_status,
+        }
+    except Exception as e:
+        results["invidious"] = {"error": str(e)[:120]}
+
+    # 3. CnvMP3 fetch universal (YouTube + Facebook)
+    for label, u in [("cnv_yt", yt_url), ("cnv_fb", fb_url)]:
+        try:
+            cs = creq.Session(impersonate="chrome124")
+            ch = cs.get("https://cnvmp3.com/", timeout=10)
+            r = cs.post(
+                "https://cnvmp3.com/fetch.php",
+                json={"url": u, "downloadMode": "auto", "filenameStyle": "basic", "audioBitrate": "128"},
+                headers={"Origin": "https://cnvmp3.com", "Referer": ch.url or "https://cnvmp3.com/", "Accept": "application/json"},
+                timeout=14,
+            )
+            results[label] = {"status": r.status_code, "body": r.text[:160]}
+        except Exception as e:
+            results[label] = {"error": str(e)[:120]}
+
+    # 4. FDownloader Facebook
+    try:
+        r = creq.post(
+            "https://v3.fdownloader.net/api/ajaxSearch",
+            data={"q": fb_url, "lang": "en", "web": "fdownloader.net", "v": "v2", "w": ""},
+            headers={"Origin": "https://fdownloader.net", "Referer": "https://fdownloader.net/"},
+            impersonate="chrome124",
+            timeout=12,
+        )
+        d = r.json() if r.status_code == 200 else {}
+        html_part = d.get("data") or ""
+        links = len(re.findall(r'https?://[^\s"\'<>]+(?:snapcdn|fbcdn)[^\s"\'<>]+', html_part))
+        results["fdownloader"] = {"status": r.status_code, "api_status": d.get("status"), "links": links}
+    except Exception as e:
+        results["fdownloader"] = {"error": str(e)[:120]}
+
+    # 5. Facebook Embed Plugin
+    try:
+        from urllib.parse import quote
+        r = creq.get(
+            f"https://www.facebook.com/plugins/video.php?href={quote(fb_url, safe='')}&show_text=0",
+            impersonate="chrome124",
+            timeout=12,
+        )
+        has_media = ("fbcdn.net" in r.text) or ("hd_src" in r.text) or ("sd_src" in r.text)
+        results["fb_plugin"] = {"status": r.status_code, "has_media": has_media, "len": len(r.text)}
+    except Exception as e:
+        results["fb_plugin"] = {"error": str(e)[:120]}
+
+    return {"vid": vid, "results": results}
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -1049,6 +1151,8 @@ async def api_get_cookie_status():
                         d = parts[0].lstrip(".")
                         if d:
                             domains.add(d)
+        if not domains:
+            return {"has_cookies": False, "size": 0, "domains": [], "updated_at": None}
         return {
             "has_cookies": True,
             "size": size,

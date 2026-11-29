@@ -100,12 +100,6 @@
                     <span>Dùng trên ĐT</span>
                 </button>
 
-                <!-- Login Session & Cookie Button (Optional) -->
-                <button onclick="triggerLoginSession()" class="flex items-center space-x-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold transition shadow-sm" title="Chỉ dùng khi muốn tải Story Facebook/Instagram bạn bè riêng tư. Tải video công khai KHÔNG CẦN đăng nhập!">
-                    <i class="fa-solid fa-key text-slate-400"></i>
-                    <span class="text-slate-300">Cookie (Tùy chọn)</span>
-                </button>
-
                 <!-- Settings Button -->
                 <button onclick="openModal('settingsModal')" class="w-9 h-9 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 flex items-center justify-center text-slate-300 hover:text-white transition">
                     <i class="fa-solid fa-gear"></i>
@@ -125,7 +119,7 @@
             <div class="relative z-10 space-y-4">
                 <div class="text-center sm:text-left space-y-1">
                     <h1 class="text-2xl sm:text-3xl font-extrabold text-white">Dán Link Video Để Tải Ngay Lập Tức</h1>
-                    <p class="text-sm text-slate-400">Tự động xóa logo TikTok & Douyin, tải video HD từ Facebook, YouTube, Instagram, Threads, X... (100% Không cần đăng nhập)</p>
+                    <p class="text-sm text-slate-400">Tự động xóa logo TikTok &amp; Douyin • Tải HD đa luồng YouTube, Facebook, Instagram, Threads, X... (100% Không cần Cookie)</p>
                 </div>
 
                 <!-- Smart Mode & Cloud-to-Desktop Direct Banner -->
@@ -539,13 +533,13 @@
             <div class="flex items-center justify-between border-b border-slate-800 pb-3">
                 <div class="flex items-center space-x-2">
                     <i class="fa-solid fa-gear text-emerald-400"></i>
-                    <h3 class="font-bold text-white text-base">Cài Đặt Hệ Thống & Quản Lý Cookie</h3>
+                    <h3 class="font-bold text-white text-base">Cài Đặt Hệ Thống &amp; Tùy Chọn Nâng Cao</h3>
                 </div>
                 <button onclick="closeModal('settingsModal')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark text-lg"></i></button>
             </div>
 
             <div class="space-y-4 text-xs">
-                <!-- Multi-Platform Social Media Cookie Manager -->
+                <!-- Optional Private Cookie Manager -->
                 <div class="p-3.5 rounded-xl bg-slate-800/80 border border-slate-700/80 space-y-2.5">
                     <div class="flex items-center justify-between">
                         <div class="flex items-center space-x-2">
@@ -555,25 +549,25 @@
                                 <i class="fa-brands fa-tiktok text-pink-400 text-sm"></i>
                                 <i class="fa-brands fa-instagram text-amber-400 text-sm"></i>
                             </div>
-                            <span class="font-bold text-white text-xs">Quản Lý Cookie Đa Mạng Xã Hội</span>
+                            <span class="font-bold text-white text-xs">Cookie Bạn Bè Riêng Tư (Không Bắt Buộc)</span>
                         </div>
                         <div class="flex items-center space-x-1.5">
                             <button type="button" onclick="pasteCookieFromClipboard()" class="text-[11px] text-emerald-400 hover:text-emerald-300 font-semibold flex items-center space-x-1 px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20" title="Dán nhanh cookie từ Clipboard">
                                 <i class="fa-regular fa-paste"></i>
                                 <span>Dán</span>
                             </button>
-                            <span id="cookieStatusBadge" class="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                                <i class="fa-solid fa-circle-exclamation mr-1"></i>Chưa gắn Cookie
+                            <span id="cookieStatusBadge" class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                                <i class="fa-solid fa-shield-halved mr-1"></i>Chế độ Không Cookie
                             </span>
                         </div>
                     </div>
                     <p class="text-[11px] text-slate-400 leading-relaxed">
-                        Dùng khi tải <span class="text-blue-300 font-semibold">Story Facebook 24h</span>, video nhóm riêng tư, hoặc giải quyết <span class="text-red-400 font-semibold">YouTube Cloud 429</span>. Hệ thống tự động nhận diện và gộp cookie của nhiều nền tảng (YouTube, FB, TikTok, Instagram...) vào chung!
+                        YouTube, Facebook Reels/Watch/Story công khai, TikTok, Instagram, Threads đều tải tự động <span class="text-emerald-400 font-semibold">không cần Cookie</span>. Chỉ dán vào đây nếu bạn muốn tải bài viết/Story bạn bè riêng tư bị khóa chế độ bạn bè.
                     </p>
-                    <textarea id="settingCookieInput" rows="2" placeholder="Dán cookie (c_user=...; xs=...) hoặc file Netscape cookies.txt (YouTube, FB, TikTok, X)..." class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-blue-500"></textarea>
+                    <textarea id="settingCookieInput" rows="2" placeholder="Tùy chọn nâng cao: chỉ dán cookie nếu cần tải nội dung bạn bè riêng tư..." class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-blue-500"></textarea>
                     
                     <div class="flex items-center justify-between pt-1">
-                        <span id="cookieInfoText" class="text-[10px] text-slate-500">Chưa có phiên lưu</span>
+                        <span id="cookieInfoText" class="text-[10px] text-emerald-400">🟢 Hệ thống tự động lách không cần Cookie</span>
                         <div class="flex items-center space-x-2">
                             <button type="button" onclick="clearCookies()" id="btnClearCookie" class="hidden px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 text-[11px] font-semibold transition">
                                 <i class="fa-solid fa-trash-can mr-1"></i>Xóa Hết

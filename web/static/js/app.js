@@ -305,11 +305,11 @@ async function loadCookieStatus() {
             if (btnClear) btnClear.classList.remove('hidden');
         } else {
             if (badge) {
-                badge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30';
-                badge.innerHTML = '<i class="fa-solid fa-circle-exclamation mr-1"></i>Chưa gắn Cookie';
+                badge.className = 'px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
+                badge.innerHTML = '<i class="fa-solid fa-shield-halved mr-1"></i>Chế độ Không Cookie';
             }
             if (infoText) {
-                infoText.textContent = '⚪ Chưa có phiên đăng nhập lưu trữ';
+                infoText.textContent = '🟢 Hệ thống tự động lách không cần Cookie cho mọi nền tảng công khai';
             }
             if (btnClear) btnClear.classList.add('hidden');
         }
@@ -1035,12 +1035,12 @@ async function checkSmartModeStatus() {
                 `;
                 banner.classList.remove('hidden');
             } else {
-                banner.className = "flex items-center space-x-2.5 bg-slate-900/90 border border-slate-700/80 rounded-xl p-3 text-slate-300 text-xs";
+                banner.className = "flex items-center space-x-2.5 bg-emerald-950/40 border border-emerald-500/30 rounded-xl p-3 text-slate-300 text-xs";
                 banner.innerHTML = `
-                    <i class="fa-solid fa-circle-info text-cyan-400 text-base"></i>
+                    <i class="fa-solid fa-bolt text-emerald-400 text-base"></i>
                     <div>
-                        <span class="text-white font-semibold">Tải TikTok, Facebook Reels, Douyin HD không logo trực tiếp tại đây!</span>
-                        <div class="text-[11px] text-slate-400">💡 Với YouTube: Hãy mở tool trên máy tính bằng file <code class="text-emerald-400 font-bold">run_web.bat</code> rồi bấm <b>"Dùng trên ĐT"</b> để tải không cần tài khoản!</div>
+                        <span class="text-white font-semibold">Chế độ Cloud Đa Tầng Siêu Tốc (100% Không Cần Cookie):</span>
+                        <div class="text-[11px] text-emerald-400">🚀 Tải trực tiếp YouTube Shorts/Video, Facebook Reels/Watch, TikTok &amp; Douyin không logo, Instagram, Threads mà không cần đăng nhập hay cài đặt!</div>
                     </div>
                 `;
                 banner.classList.remove('hidden');

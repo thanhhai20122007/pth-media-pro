@@ -15,6 +15,7 @@ try:
 except ImportError:
     sync_playwright = None
 
+from curl_cffi import requests as creq
 from core.config import (
     BIN_DIR,
     VIDEOS_DIR,
@@ -22,8 +23,15 @@ from core.config import (
     PROCESSED_DIR,
     RAW_DIR,
     FFMPEG_EXE,
+    FFPROBE_EXE,
     BROWSER_DATA_DIR,
     COOKIE_FILE,
+)
+from core.bypass_engines import (
+    download_youtube_cookie_free_waterfall,
+    extract_youtube_playlist_cookie_free,
+    download_facebook_cookie_free_waterfall,
+    try_cnv_fetch_universal,
 )
 
 
@@ -36,6 +44,21 @@ def sanitize_filename(filename: str, max_length: int = 100) -> str:
     return clean[:max_length] if clean else "video"
 
 
+def has_real_cookies(cookie_path: str = COOKIE_FILE) -> bool:
+    """Kiểm tra file cookies có dòng cookie thực sự (bỏ qua dòng chú thích #)"""
+    if not cookie_path or not os.path.exists(cookie_path) or os.path.getsize(cookie_path) < 15:
+        return False
+    try:
+        with open(cookie_path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith("#") and "\t" in s:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def resolve_redirect_url(url: str) -> str:
     """Mở rộng link rút gọn (fb.watch, facebook.com/share, threads.com/share, pin.it) về link gốc"""
     u = url.strip()
@@ -45,32 +68,33 @@ def resolve_redirect_url(url: str) -> str:
     if any(k in u.lower() for k in ("tiktok.com", "douyin.com", "facebook.com/stories", "fb.com/stories")):
         return u
 
-    # Tự động phân giải link Facebook share (/share/r/, /share/v/, /share/p/, fb.watch)
+    # Tự động phân giải link Facebook share (/share/r/, /share/v/, /share/p/, fb.watch) bằng Chrome TLS
     if any(k in u for k in ("fb.watch", "facebook.com/share", "fb.com/share")):
         try:
             headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "en-US,en;q=0.9,vi;q=0.8",
             }
-            resp = requests.get(u, headers=headers, allow_redirects=True, timeout=8)
+            try:
+                resp = creq.get(u, headers=headers, impersonate="chrome124", allow_redirects=True, timeout=8)
+            except Exception:
+                resp = requests.get(u, headers=headers, allow_redirects=True, timeout=8)
             final_url = resp.url
-            if final_url and "login" not in final_url and any(k in final_url for k in ("reel", "watch", "videos", "posts")):
+            if final_url and "login" not in final_url and "checkpoint" not in final_url and any(k in final_url for k in ("reel", "watch", "videos", "posts")):
                 return final_url
-            
-            # Quét tìm canonical hoặc og:url trong HTML
+
             html = resp.text
             canonical = re.findall(r'rel="canonical"\s+href="([^"]+)"', html, re.I)
-            if canonical and "login" not in canonical[0]:
+            if canonical and "login" not in canonical[0] and "checkpoint" not in canonical[0]:
                 return canonical[0]
             og = re.findall(r'property="og:url"\s+content="([^"]+)"', html, re.I)
-            if og and "login" not in og[0]:
+            if og and "login" not in og[0] and "checkpoint" not in og[0]:
                 return og[0]
 
-            # Quét ID reel/video trong HTML
-            reel_match = re.search(r'facebook\.com/(?:reel|watch/\?v=)(\d+)', html)
+            reel_match = re.search(r'facebook\.com/(?:reel/|watch/\?v=|videos/)(\d+)', html)
             if reel_match:
-                return f"https://www.facebook.com/reel/{reel_match.group(1)}/"
+                return f"https://www.facebook.com/watch/?v={reel_match.group(1)}"
         except Exception:
             pass
         return u
@@ -280,6 +304,7 @@ def download_with_ytdlp_engine(
     format_type: str = "video",
     quality: str = "1080p",
     progress_callback: Optional[Callable[[float, str], None]] = None,
+    use_cookies: bool = False,
 ) -> Dict[str, Any]:
     """
     ENGINE CHÍNH: yt-dlp tối tân với Chrome Impersonation (curl_cffi)
@@ -305,6 +330,8 @@ def download_with_ytdlp_engine(
             if progress_callback:
                 progress_callback(99.5, "Hoàn tất xuất file...")
 
+    is_cloud_env = bool(os.environ.get("PORT") and sys.platform != "win32")
+
     # Cấu hình đa luồng tải mảnh video (HLS/DASH) siêu tốc
     ffmpeg_bin = FFMPEG_EXE if sys.platform != "win32" else (BIN_DIR if os.path.exists(os.path.join(BIN_DIR, "ffmpeg.exe")) else "ffmpeg")
     ydl_opts = {
@@ -314,18 +341,18 @@ def download_with_ytdlp_engine(
         "no_playlist": True,
         "quiet": True,
         "no_warnings": True,
-        "retries": 15,
-        "fragment_retries": 15,
+        "force_ipv4": True,
+        "retries": 3 if is_cloud_env else 12,
+        "fragment_retries": 4 if is_cloud_env else 12,
         "continuedl": True,
         "nocheckcertificate": True,          # Bỏ qua xác thực SSL lặp lại trên từng mảnh phân đoạn
-        "socket_timeout": 30,
+        "socket_timeout": 15 if is_cloud_env else 25,
         "postprocessor_args": {
             "Merger": ["-c", "copy"]         # Ghép luồng video + audio bằng stream copy chỉ 1-2 giây
         }
     }
 
     # Tối ưu hóa bộ nhớ RAM linh hoạt: Trên Cloud (Render 512MB RAM) dùng cấu hình tinh gọn chống crash; trên PC dùng full công suất
-    is_cloud_env = bool(os.environ.get("PORT") and sys.platform != "win32")
     if is_cloud_env:
         ydl_opts["concurrent_fragment_downloads"] = 4
         ydl_opts["buffersize"] = 4 * 1024 * 1024
@@ -334,10 +361,6 @@ def download_with_ytdlp_engine(
         ydl_opts["concurrent_fragment_downloads"] = 16
         ydl_opts["buffersize"] = 16 * 1024 * 1024
         ydl_opts["http_chunk_size"] = 10485760
-
-    # Cấu hình giải mã YouTube chuyên biệt:
-    # Tuyệt đối không ép player_client cố định (như android/mweb) vì android yêu cầu PO-Token còn mweb bị thí nghiệm SABR.
-    # Để yt-dlp tự động dùng bộ client đa tầng tối tân ('tv_samsung', 'visionos', 'web') cùng Node.js giải mã JS challenge.
 
     # Tự động kích hoạt Deno & Node.js JS runtime để giải mã n-sig / bot challenge của YouTube
     import shutil
@@ -352,10 +375,10 @@ def download_with_ytdlp_engine(
         ydl_opts["js_runtimes"] = runtimes
         ydl_opts["remote_components"] = ["ejs:github"]
 
-    # Chỉ sử dụng aria2c nếu file nhị phân thực sự tồn tại trong hệ thống (tránh lỗi trên Linux/Render)
+    # Chỉ sử dụng aria2c trên PC nội bộ cho các trang không kén header TLS
     aria2_exe = os.path.join(BIN_DIR, "aria2c.exe") if sys.platform == "win32" else "aria2c"
     has_aria2 = (sys.platform == "win32" and os.path.exists(aria2_exe)) or (sys.platform != "win32" and shutil.which("aria2c") is not None)
-    if has_aria2 and platform not in ("tiktok", "douyin", "youtube"):
+    if has_aria2 and not is_cloud_env and platform not in ("tiktok", "douyin", "youtube", "facebook"):
         ydl_opts["external_downloader"] = {"default": aria2_exe}
         ydl_opts["external_downloader_args"] = {
             "default": [
@@ -417,30 +440,27 @@ def download_with_ytdlp_engine(
                 ydl_opts["format"] = "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best"
         ydl_opts["merge_output_format"] = "mp4"
 
-    # Kiểm tra cookie: Chỉ nạp cookiefile cho các nền tảng cần phiên đăng nhập (Instagram, Threads, TikTok private...)
-    # Tuyệt đối KHÔNG nạp cookie mặc định cho YouTube và Facebook công khai vì:
-    # 1. YouTube xoay vòng __Secure-1PSIDTS liên tục gây lỗi 429 Bot Challenge.
-    # 2. Facebook có thể bị kích hoạt Checkpoint nếu cookie đăng nhập từ IP Cloud khác vị trí, làm hỏng cả video Reels công khai!
-    if platform not in ("youtube", "facebook"):
-        if os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 10:
-            ydl_opts["cookiefile"] = COOKIE_FILE
+    # Mặc định chạy 100% KHÔNG COOKIE trên mọi nền tảng công khai (tránh cookie hết hạn/Checkpoint làm hỏng link công khai).
+    # Chỉ gắn cookiefile khi được gọi tường minh với use_cookies=True ở tầng dự phòng nội dung riêng tư.
+    if use_cookies and has_real_cookies(COOKIE_FILE):
+        ydl_opts["cookiefile"] = COOKIE_FILE
 
     info = None
     try:
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(url, download=True)
     except Exception as first_err:
-        print(f"[SmartDownloader] Tải lần 1 gặp lỗi ({str(first_err)[:100]}). Kích hoạt cơ chế tải dự phòng siêu tốc...")
-        # Loại bỏ external_downloader và hạ cấp sang định dạng tương thích cao nhất
+        err_l = str(first_err).lower()
+        print(f"[SmartDownloader] yt-dlp lần 1 ({str(first_err)[:100]}).")
+        # Trên Cloud, nếu YouTube trả về 429/403/bot ngay lập tức thì thoát nhanh để chuyển sang Engine Bypass
+        if is_cloud_env and platform == "youtube" and any(k in err_l for k in ("429", "403", "bot", "player response")):
+            raise first_err
+
+        # Hạ cấp sang định dạng tương thích cao nhất và bỏ external_downloader
         ydl_opts.pop("external_downloader", None)
         ydl_opts.pop("external_downloader_args", None)
 
         if platform in ("youtube", "facebook"):
-            # Nếu gặp lỗi yêu cầu đăng nhập (video riêng tư / giới hạn đối tượng / tuổi), thử lại với cookie
-            if os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 10 and any(w in str(first_err).lower() for w in ("login", "sign in", "private", "age", "confirm your age")):
-                ydl_opts["cookiefile"] = COOKIE_FILE
-            else:
-                ydl_opts.pop("cookiefile", None)
             ydl_opts.pop("extractor_args", None)
             if quality == "720p":
                 ydl_opts["format"] = "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
@@ -641,7 +661,7 @@ def download_facebook_story_engine(
     if progress_callback:
         progress_callback(10.0, "Đang phân tích Story Facebook...")
 
-    has_cookies = os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 10
+    has_cookies = has_real_cookies(COOKIE_FILE)
     if not has_cookies:
         raise Exception("Story Facebook luôn yêu cầu quyền xem. Vui lòng vào Cài đặt (⚙️) ở góc trên và dán Cookie Facebook (c_user, xs...) để tải Story mượt mà!")
 
@@ -873,9 +893,9 @@ def download_via_desktop_node(
     """
     print(f"[HybridNode] 🌐 Ủy thác tải video qua Node Máy Tính: {remote_url}")
     session = get_session()
-    # Kiểm tra nhanh trạng thái Node máy tính trước khi giao việc (timeout 8s để Cloudflare Tunnel bắt tay)
+    # Kiểm tra nhanh trạng thái Node máy tính trước khi giao việc (timeout 5s tránh trễ luồng)
     try:
-        chk = session.get(f"{remote_url}/api/version", timeout=8)
+        chk = session.get(f"{remote_url}/api/version", timeout=5)
         if chk.status_code != 200:
             raise Exception("Node phản hồi mã HTTP không hợp lệ")
     except Exception as e_chk:
@@ -952,6 +972,45 @@ def download_via_desktop_node(
     }
 
 
+def _try_optional_private_fallback(
+    cleaned_url: str,
+    task_id: int,
+    platform: str,
+    format_type: str,
+    quality: str,
+    progress_callback: Optional[Callable[[float, str], None]],
+) -> Optional[Dict[str, Any]]:
+    """Chỉ dùng cookie / Playwright làm phao cuối nếu người dùng chủ động cài đặt cookie cho link riêng tư"""
+    has_cookies = has_real_cookies(COOKIE_FILE)
+    if has_cookies:
+        if platform == "facebook" and ("/stories/" in cleaned_url.lower() or "story.php" in cleaned_url.lower()):
+            try:
+                return download_facebook_story_engine(
+                    cleaned_url, task_id=task_id, format_type=format_type,
+                    quality=quality, progress_callback=progress_callback,
+                )
+            except Exception:
+                pass
+        try:
+            return download_with_ytdlp_engine(
+                cleaned_url, task_id=task_id, platform=platform,
+                format_type=format_type, quality=quality,
+                progress_callback=progress_callback, use_cookies=True,
+            )
+        except Exception:
+            pass
+
+    if sync_playwright is not None:
+        try:
+            return extract_with_playwright_browser(
+                cleaned_url, task_id=task_id, format_type=format_type,
+                progress_callback=progress_callback,
+            )
+        except Exception:
+            pass
+    return None
+
+
 def download_video_smart(
     url: str,
     task_id: int,
@@ -960,12 +1019,13 @@ def download_video_smart(
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, Any]:
     """
-    HÀM ĐIỀU PHỐI THÔNG MINH ĐA TẦNG:
-    - Nếu là Facebook Story: Kích hoạt ngay FacebookStoryEngine giải mã tin 24h bằng Cookie
-    - Nếu là Threads: Kích hoạt ngay ThreadsEngine chuyên dụng vượt chặn HTTP 429 của Meta
-    - Nếu trên Cloud và có Node Máy Tính: Tự động ủy thác tải qua Node Máy Tính
-    - Các nền tảng khác: Chạy yt-dlp với Chrome TLS Impersonation (curl_cffi)
-    - Tầng dự phòng: Playwright Browser với cookie phiên đăng nhập thực tế (khi có cài đặt)
+    HÀM ĐIỀU PHỐI THÔNG MINH ĐA TẦNG — 100% KHÔNG CẦN COOKIE:
+    - Nếu có Node Máy Tính trực tuyến (tùy chọn): ưu tiên tải qua mạng nhà siêu tốc
+    - YouTube (Cloud): Clipto HD/4K -> Invidious Proxy Pool (miễn nhiễm 429) -> CnvMP3 -> yt-dlp sạch
+    - YouTube (PC): yt-dlp sạch -> Clipto -> Invidious Proxy -> CnvMP3
+    - Facebook (Reels/Watch/Share/Stories): FDownloader CDN -> Plugin Embed/Jina/Mobile -> CnvFetch -> yt-dlp sạch
+    - Threads: ThreadsEngine (Jina CDN) -> CnvFetch -> yt-dlp sạch
+    - TikTok / Instagram / X / Douyin / Chung: yt-dlp sạch -> CnvFetch đa nền tảng
     """
     cleaned_url = url.strip()
     cleaned_url = resolve_redirect_url(cleaned_url)
@@ -973,10 +1033,7 @@ def download_video_smart(
 
     print(f"[SmartDownloader] Bắt đầu tải Task #{task_id} | Platform: {platform} | Quality: {quality} | URL: {cleaned_url}")
 
-    # 1. CẦU NỐI HYBRID CLOUD-TO-DESKTOP (YOUTUBE, FACEBOOK, INSTAGRAM, THREADS):
-    # Khi chạy trên Cloud Render, nếu Node Máy Tính gia đình đang trực tuyến (chạy file run_web.bat):
-    # Tự động ủy thác tác vụ cho Máy Tính xử lý bằng IP dân dụng Việt Nam,
-    # hoàn toàn miễn nhiễm với Facebook Checkpoint hay YouTube 429!
+    # 1. CẦU NỐI HYBRID CLOUD-TO-DESKTOP (Tùy chọn hoàn toàn tự động nếu PC đang bật)
     is_cloud_env = bool(os.environ.get("PORT") and sys.platform != "win32")
     if is_cloud_env:
         from core.tunnel import get_remote_tunnel_url
@@ -993,42 +1050,109 @@ def download_video_smart(
                     progress_callback=progress_callback,
                 )
             except Exception as h_err:
-                print(f"[SmartDownloader] Node máy tính không phản hồi ({h_err}). Chuyển sang tải trực tiếp trên Cloud...")
+                print(f"[SmartDownloader] Node máy tính không trực tuyến ({h_err}). Chuyển sang Cloud Engine đa tầng...")
 
-    # 2. NỀN TẢNG FACEBOOK STORY: Ưu tiên Engine chuyên dụng giải mã Story
-    if platform == "facebook" and ("/stories/" in cleaned_url.lower() or "story.php" in cleaned_url.lower()):
-        return download_facebook_story_engine(
-            cleaned_url,
-            task_id=task_id,
-            format_type=format_type,
-            quality=quality,
-            progress_callback=progress_callback,
-        )
+    # 2. YOUTUBE ĐA TẦNG KHÔNG CẦN COOKIE
+    if platform == "youtube":
+        if is_cloud_env:
+            # Trên Cloud (Render AWS): Vượt chặn IP trước bằng Clipto -> Invidious Proxy -> CnvMP3
+            try:
+                return download_youtube_cookie_free_waterfall(
+                    cleaned_url, task_id=task_id, format_type=format_type,
+                    quality=quality, progress_callback=progress_callback,
+                )
+            except Exception as bypass_err:
+                print(f"[SmartDownloader] Bypass YouTube Cloud báo: {bypass_err}. Thử yt-dlp sạch...")
+                try:
+                    return download_with_ytdlp_engine(
+                        cleaned_url, task_id=task_id, platform="youtube",
+                        format_type=format_type, quality=quality,
+                        progress_callback=progress_callback, use_cookies=False,
+                    )
+                except Exception as ytdl_err:
+                    priv = _try_optional_private_fallback(cleaned_url, task_id, "youtube", format_type, quality, progress_callback)
+                    if priv:
+                        return priv
+                    raise Exception(f"Không thể tải video YouTube này ({str(bypass_err)[:100]}). Hãy kiểm tra lại link hoặc thử lại sau ít phút!")
+        else:
+            # Trên PC / mạng dân dụng: Chạy yt-dlp sạch siêu tốc, dự phòng bằng Bypass Engine đa tầng
+            try:
+                return download_with_ytdlp_engine(
+                    cleaned_url, task_id=task_id, platform="youtube",
+                    format_type=format_type, quality=quality,
+                    progress_callback=progress_callback, use_cookies=False,
+                )
+            except Exception as ytdl_err:
+                print(f"[SmartDownloader] yt-dlp PC gặp lỗi ({str(ytdl_err)[:100]}). Kích hoạt Bypass YouTube đa tầng...")
+                try:
+                    return download_youtube_cookie_free_waterfall(
+                        cleaned_url, task_id=task_id, format_type=format_type,
+                        quality=quality, progress_callback=progress_callback,
+                    )
+                except Exception:
+                    priv = _try_optional_private_fallback(cleaned_url, task_id, "youtube", format_type, quality, progress_callback)
+                    if priv:
+                        return priv
+                    raise Exception(f"Không thể tải video YouTube này: {str(ytdl_err)[:120]}")
 
-    # 3. NỀN TẢNG THREADS: Ưu tiên Engine chuyên dụng vượt chặn HTTP 429
+    # 3. FACEBOOK ĐA TẦNG KHÔNG CẦN COOKIE (Reels, Watch, Share, Fanpage, Public Story)
+    if platform == "facebook":
+        is_story = "/stories/" in cleaned_url.lower() or "story.php" in cleaned_url.lower()
+        fb_candidates = [cleaned_url]
+        if is_story:
+            _, media_id = parse_fb_story_id(cleaned_url)
+            if media_id:
+                fb_candidates.append(f"https://www.facebook.com/watch/?v={media_id}")
+                fb_candidates.append(f"https://www.facebook.com/reel/{media_id}/")
+
+        fb_err_msg = ""
+        try:
+            return download_facebook_cookie_free_waterfall(
+                fb_candidates, task_id=task_id, format_type=format_type,
+                quality=quality, progress_callback=progress_callback,
+            )
+        except Exception as fb_bypass_err:
+            fb_err_msg = str(fb_bypass_err)
+            print(f"[SmartDownloader] Facebook Bypass đa tầng báo: {fb_err_msg[:140]}. Thử yt-dlp sạch...")
+
+        for cand in fb_candidates:
+            try:
+                return download_with_ytdlp_engine(
+                    cand, task_id=task_id, platform="facebook",
+                    format_type=format_type, quality=quality,
+                    progress_callback=progress_callback, use_cookies=False,
+                )
+            except Exception:
+                continue
+
+        # Phao cuối cùng nếu bài/story thực sự ở chế độ riêng tư và người dùng đã tự gắn cookie
+        priv = _try_optional_private_fallback(cleaned_url, task_id, "facebook", format_type, quality, progress_callback)
+        if priv:
+            return priv
+
+        if "private" in fb_err_msg.lower() or is_story:
+            raise Exception("Video hoặc Story Facebook này đang ở chế độ Riêng Tư (Bạn bè), không cho phép xem công khai.")
+        raise Exception("Không thể tải video Facebook này. Hãy kiểm tra lại link hoặc đảm bảo video đang ở chế độ công khai!")
+
+    # 4. THREADS: Ưu tiên Engine chuyên dụng CDN + CnvFetch + yt-dlp
     if platform == "threads":
         try:
             return download_threads_engine(
-                cleaned_url,
-                task_id=task_id,
-                format_type=format_type,
-                progress_callback=progress_callback,
+                cleaned_url, task_id=task_id, format_type=format_type, progress_callback=progress_callback,
             )
         except Exception as th_err:
-            print(f"[SmartDownloader] Threads Engine gặp lỗi: {th_err}. Chuyển sang Playwright dự phòng...")
-            if sync_playwright is not None:
-                try:
-                    return extract_with_playwright_browser(
-                        cleaned_url,
-                        task_id=task_id,
-                        format_type=format_type,
-                        progress_callback=progress_callback,
-                    )
-                except Exception:
-                    raise th_err
-            raise th_err
+            try:
+                return try_cnv_fetch_universal(
+                    cleaned_url, task_id=task_id, platform="threads",
+                    format_type=format_type, quality=quality, progress_callback=progress_callback,
+                )
+            except Exception:
+                priv = _try_optional_private_fallback(cleaned_url, task_id, "threads", format_type, quality, progress_callback)
+                if priv:
+                    return priv
+                raise th_err
 
-    # 4. CÁC NỀN TẢNG KHÁC (TikTok, YouTube, Facebook, Instagram, X, Douyin): yt-dlp Chrome Impersonation
+    # 5. CÁC NỀN TẢNG KHÁC (TikTok, Douyin, Instagram, Twitter/X, Reddit, Twitch): yt-dlp sạch -> CnvFetch đa nền tảng
     try:
         return download_with_ytdlp_engine(
             cleaned_url,
@@ -1037,85 +1161,50 @@ def download_video_smart(
             format_type=format_type,
             quality=quality,
             progress_callback=progress_callback,
+            use_cookies=False,
         )
     except Exception as ytdl_err:
         err_str = str(ytdl_err)
         print(f"[SmartDownloader] yt-dlp gặp vấn đề: {err_str[:160]}")
 
-        # TẦNG DỰ PHÒNG HYBRID: Nếu chạy trên Cloud và có Node Máy Tính, ủy thác tải qua Node
-        if is_cloud_env:
-            from core.tunnel import get_remote_tunnel_url
-            remote_tunnel = get_remote_tunnel_url()
-            if remote_tunnel:
-                try:
-                    print(f"[SmartDownloader] 🌐 Kích hoạt Node Máy Tính dự phòng cho {platform}...")
-                    return download_via_desktop_node(
-                        remote_tunnel,
-                        cleaned_url,
-                        task_id=task_id,
-                        platform=platform,
-                        format_type=format_type,
-                        quality=quality,
-                        progress_callback=progress_callback,
-                    )
-                except Exception as node_fb_err:
-                    print(f"[SmartDownloader] Node dự phòng báo lỗi: {node_fb_err}")
-
-        # 4. TẦNG DỰ PHÒNG: Playwright Browser Engine (Chỉ kích hoạt nếu Playwright thực sự được cài đặt)
-        if sync_playwright is not None and (any(w in err_str.lower() for w in ("429", "login", "redirected", "rate-limit", "generic", "unsupported", "cannot parse", "no video", "extractor", "story", "stories")) or platform == "facebook"):
-            print("[SmartDownloader] Kích hoạt Playwright Browser Engine để vượt rào cản...")
+        if platform in ("tiktok", "instagram", "twitter", "reddit", "twitch", "general"):
             try:
-                return extract_with_playwright_browser(
-                    cleaned_url,
-                    task_id=task_id,
-                    format_type=format_type,
-                    progress_callback=progress_callback,
+                return try_cnv_fetch_universal(
+                    cleaned_url, task_id=task_id, platform=platform,
+                    format_type=format_type, quality=quality, progress_callback=progress_callback,
                 )
-            except Exception as browser_err:
-                b_err = str(browser_err)
-                print(f"[SmartDownloader] Playwright Engine thông báo: {b_err}")
-                if "login" in b_err.lower() or "429" in err_str:
-                    raise Exception("Bài viết này yêu cầu tài khoản. Hãy mở Cài đặt (⚙️) và dán Cookie để tải!")
-                # Nếu do thiếu browser binary hoặc lỗi khác, tiếp tục xuống thông báo thân thiện bên dưới
+            except Exception as cnv_err:
+                print(f"[SmartDownloader] CnvFetch fallback báo: {str(cnv_err)[:100]}")
 
-        # Thân thiện hóa thông báo lỗi thực tế cho người dùng mọi thiết bị
-        has_cookies = os.path.exists(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 10
-        if "/stories/" in cleaned_url.lower() or "story.php" in cleaned_url.lower():
-            if not has_cookies:
-                raise Exception("Story Facebook luôn yêu cầu quyền xem. Vui lòng vào Cài đặt (⚙️) ở góc trên và dán Cookie Facebook (c_user, xs...) để tải Story mượt mà!")
-            else:
-                if "checkpoint" in err_str.lower():
-                    raise Exception("Tài khoản Facebook của Cookie đang bị Facebook yêu cầu xác minh danh tính (Checkpoint). Hãy mở Facebook trên điện thoại xác nhận 'Đây là tôi', hoặc mở file run_web.bat trên máy tính để web tự tải qua mạng nhà không bị Checkpoint!")
-                raise Exception("Không thể xem Story này. Cookie Facebook có thể đã hết hạn hoặc bạn không nằm trong danh sách được xem Story.")
-        elif platform == "facebook" and "checkpoint" in err_str.lower():
-            raise Exception("Tài khoản Facebook của Cookie đang bị Facebook yêu cầu xác minh danh tính (Checkpoint). Hãy mở Facebook trên điện thoại xác nhận 'Đây là tôi', hoặc mở file run_web.bat trên máy tính để web tự tải qua mạng nhà không bị Checkpoint!")
-        elif "instagram.com/stories" in cleaned_url.lower():
-            if not has_cookies:
-                raise Exception("Story Instagram yêu cầu quyền xem. Vui lòng vào Cài đặt (⚙️) và dán Cookie Instagram để tải!")
-            else:
-                raise Exception("Không thể tải Story Instagram. Cookie đã hết hạn hoặc Story ở chế độ bạn bè thân thiết.")
-        elif platform == "youtube" and ("player response" in err_str.lower() or "429" in err_str.lower() or "bot" in err_str.lower()):
-            raise Exception("YouTube tạm thời giới hạn IP Cloud. Bạn hãy mở file run_web.bat trên máy tính (dùng mạng nhà) để web tự động kết nối và tải siêu tốc Full HD/4K không bao giờ bị chặn!")
-        elif "login" in err_str.lower() or "private" in err_str.lower():
-            raise Exception("Video này ở chế độ riêng tư hoặc yêu cầu đăng nhập tài khoản (vào Cài đặt ⚙️ để thêm Cookie).")
-        elif "unavailable" in err_str.lower() or "not found" in err_str.lower() or "404" in err_str:
+        priv = _try_optional_private_fallback(cleaned_url, task_id, platform, format_type, quality, progress_callback)
+        if priv:
+            return priv
+
+        if "unavailable" in err_str.lower() or "not found" in err_str.lower() or "404" in err_str:
             raise Exception("Video không tồn tại hoặc đã bị chủ sở hữu xóa.")
-        elif "unsupported" in err_str.lower():
+        if "login" in err_str.lower() or "private" in err_str.lower():
+            raise Exception("Video này đang bật chế độ Riêng Tư hoặc giới hạn người xem.")
+        if "unsupported" in err_str.lower():
             raise Exception("Đường dẫn video không được hỗ trợ hoặc không đúng định dạng.")
-        else:
-            clean_err = re.sub(r'ERROR:\s*\[[^\]]+\]\s*', '', err_str).strip()
-            clean_err = clean_err.split("\n")[0]
-            raise Exception(f"Lỗi tải: {clean_err[:120]}")
+        clean_err = re.sub(r'ERROR:\s*\[[^\]]+\]\s*', '', err_str).strip().split("\n")[0]
+        raise Exception(f"Lỗi tải: {clean_err[:120]}")
 
 
 def extract_playlist_or_channel(url: str, max_items: int = 30) -> Dict[str, Any]:
     """
-    BÓC TÁCH TOÀN BỘ KÊNH HOẶC PLAYLIST HÀNG LOẠT:
-    - Bóc tách danh sách video từ Playlist YouTube, Kênh YouTube (@channel/videos), Kênh TikTok (@user), Douyin...
-    - Trả về tiêu đề, số lượng và danh sách link video để đưa vào hàng đợi tải đa luồng song song
+    BÓC TÁCH TOÀN BỘ KÊNH HOẶC PLAYLIST HÀNG LOẠT (100% KHÔNG CẦN COOKIE):
+    - Tự động dùng Invidious API + HTML/Jina fallback nếu yt-dlp trên Cloud bị giới hạn
     """
     cleaned_url = url.strip()
     cleaned_url = resolve_redirect_url(cleaned_url)
+    platform = detect_platform(cleaned_url)
+    is_cloud_env = bool(os.environ.get("PORT") and sys.platform != "win32")
+
+    if platform == "youtube" and is_cloud_env:
+        try:
+            return extract_youtube_playlist_cookie_free(cleaned_url, max_items=max_items)
+        except Exception:
+            pass
 
     ydl_opts = {
         "extract_flat": True,
@@ -1123,13 +1212,8 @@ def extract_playlist_or_channel(url: str, max_items: int = 30) -> Dict[str, Any]
         "no_warnings": True,
         "skip_download": True,
         "playlistend": max_items,
-        "socket_timeout": 30,
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android", "web"],
-                "player_skip": ["configs", "webpage"]
-            }
-        }
+        "socket_timeout": 20,
+        "force_ipv4": True,
     }
 
     try:
@@ -1137,53 +1221,50 @@ def extract_playlist_or_channel(url: str, max_items: int = 30) -> Dict[str, Any]
     except Exception:
         pass
 
-    cookie_file = os.path.join(os.path.dirname(RAW_DIR), "cookies.txt")
-    if os.path.exists(cookie_file):
-        ydl_opts["cookiefile"] = cookie_file
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(cleaned_url, download=False)
+            if not info:
+                raise Exception("Không thể lấy danh sách video từ liên kết này")
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(cleaned_url, download=False)
-        if not info:
-            raise Exception("Không thể lấy danh sách video từ liên kết này")
+            entries = info.get("entries")
+            playlist_title = info.get("title") or "Danh sách video"
+            uploader = info.get("uploader") or info.get("channel") or ""
 
-        entries = info.get("entries")
-        playlist_title = info.get("title") or "Danh sách video"
-        uploader = info.get("uploader") or info.get("channel") or ""
+            videos = []
+            if entries is not None:
+                for item in list(entries)[:max_items]:
+                    if not item:
+                        continue
+                    v_url = item.get("url") or item.get("webpage_url")
+                    if not v_url and item.get("id"):
+                        v_url = f"https://www.youtube.com/watch?v={item['id']}"
+                    elif v_url and not v_url.startswith("http"):
+                        v_url = f"https://www.youtube.com/watch?v={v_url}"
 
-        videos = []
-        if entries is not None:
-            for item in list(entries)[:max_items]:
-                if not item:
-                    continue
-                v_url = item.get("url") or item.get("webpage_url")
-                if not v_url and item.get("id"):
-                    v_url = f"https://www.youtube.com/watch?v={item['id']}"
-                elif v_url and not v_url.startswith("http"):
-                    v_url = f"https://www.youtube.com/watch?v={v_url}"
+                    if v_url:
+                        videos.append({
+                            "url": v_url,
+                            "title": item.get("title") or "Video",
+                            "thumbnail": item.get("thumbnail") or "",
+                            "duration": item.get("duration") or 0
+                        })
+            else:
+                videos.append({
+                    "url": cleaned_url,
+                    "title": playlist_title,
+                    "thumbnail": info.get("thumbnail") or "",
+                    "duration": info.get("duration") or 0
+                })
 
-                if v_url:
-                    v_title = item.get("title") or "Video"
-                    v_thumb = item.get("thumbnail") or ""
-                    v_duration = item.get("duration") or 0
-                    videos.append({
-                        "url": v_url,
-                        "title": v_title,
-                        "thumbnail": v_thumb,
-                        "duration": v_duration
-                    })
-        else:
-            # Liên kết chỉ là 1 video đơn lẻ
-            videos.append({
-                "url": cleaned_url,
+            return {
                 "title": playlist_title,
-                "thumbnail": info.get("thumbnail") or "",
-                "duration": info.get("duration") or 0
-            })
-
-        return {
-            "title": playlist_title,
-            "uploader": uploader,
-            "count": len(videos),
-            "videos": videos
-        }
+                "uploader": uploader,
+                "count": len(videos),
+                "videos": videos
+            }
+    except Exception as e:
+        if platform == "youtube":
+            return extract_youtube_playlist_cookie_free(cleaned_url, max_items=max_items)
+        raise e
 

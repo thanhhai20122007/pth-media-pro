@@ -1,0 +1,959 @@
+import os
+import re
+import sys
+import time
+import json
+import html as html_lib
+import subprocess
+import urllib.parse
+from typing import Dict, Any, Optional, List, Callable, Tuple
+
+import requests
+from curl_cffi import requests as creq
+
+from core.config import (
+    VIDEOS_DIR,
+    AUDIOS_DIR,
+    FFMPEG_EXE,
+    FFPROBE_EXE,
+)
+
+CHROME_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# Danh sách Invidious hỗ trợ Proxy phát trực tuyến (?local=true) miễn nhiễm chặn IP Cloud
+DEFAULT_INVIDIOUS_INSTANCES = [
+    "https://yt.chocolatemoo53.com",
+    "https://inv.tux.pizza",
+    "https://invidious.nerdvpn.de",
+    "https://inv.nadeko.net",
+    "https://invidious.privacyredirect.com",
+    "https://yewtu.be",
+]
+
+_INVIDIOUS_CACHE: Dict[str, Any] = {"instances": list(DEFAULT_INVIDIOUS_INSTANCES), "fetched_at": 0.0}
+
+
+def _safe_filename(name: str, max_length: int = 80) -> str:
+    if not name:
+        return "video"
+    clean = re.sub(r'[\\/*?:"<>|]', "", name)
+    clean = re.sub(r"\s+", " ", clean).strip()
+    return clean[:max_length] if clean else "video"
+
+
+def extract_youtube_id(url: str) -> Optional[str]:
+    """Trích xuất Video ID chuẩn 11 ký tự từ mọi dạng link YouTube (Shorts, Watch, Live, youtu.be)"""
+    m = re.search(
+        r"(?:youtube\.com/(?:[^/]+/.+/|(?:v|embed|watch|shorts|live)/|.*[?&]v=)|youtu\.be/)([a-zA-Z0-9_-]{11})(?:[&?/#]|$)",
+        url.strip(),
+    )
+    return m.group(1) if m else None
+
+
+def verify_media_file(path: str, require_video: bool = True, min_bytes: int = 12000) -> bool:
+    """Kiểm tra tệp tải về thực sự chứa luồng audio/video hợp lệ bằng ffprobe (loại bỏ trang HTML lỗi/file rỗng)"""
+    if not path or not os.path.exists(path):
+        return False
+    size = os.path.getsize(path)
+    if size < min_bytes:
+        return False
+
+    try:
+        cmd = [
+            FFPROBE_EXE, "-v", "error",
+            "-show_entries", "stream=codec_type",
+            "-of", "csv=p=0",
+            path,
+        ]
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=12).decode(errors="ignore")
+        types = {line.strip().lower() for line in out.splitlines() if line.strip()}
+        if require_video:
+            return "video" in types
+        return "audio" in types or "video" in types
+    except Exception:
+        # Nếu ffprobe lỗi, kiểm tra magic bytes tối thiểu (tránh file HTML <!DOCTYPE / <html)
+        try:
+            with open(path, "rb") as f:
+                head = f.read(256).lstrip().lower()
+            if head.startswith(b"<html") or head.startswith(b"<!doctype") or head.startswith(b"{"):
+                return False
+            return size >= min_bytes
+        except Exception:
+            return False
+
+
+def download_stream_curl(
+    url: str,
+    output_path: str,
+    headers: Optional[Dict[str, str]] = None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+    min_bytes: int = 12000,
+    timeout: int = 60,
+) -> bool:
+    """Tải luồng video/audio với TLS Chrome Impersonation (curl_cffi), kiểm tra MIME chống trả HTML giả"""
+    req_headers = {"User-Agent": CHROME_UA}
+    if headers:
+        req_headers.update(headers)
+
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    resp = creq.get(
+        url,
+        headers=req_headers,
+        impersonate="chrome124",
+        stream=True,
+        allow_redirects=True,
+        timeout=timeout,
+    )
+    if resp.status_code not in (200, 206):
+        raise Exception(f"HTTP {resp.status_code}")
+
+    ct = (resp.headers.get("content-type") or "").lower()
+    if "text/html" in ct or "application/json" in ct:
+        raise Exception(f"Phản hồi không phải tệp đa phương tiện ({ct})")
+
+    total_size = int(resp.headers.get("content-length", 0) or 0)
+    downloaded = 0
+    start_t = time.time()
+    last_emit = 0.0
+
+    with open(output_path, "wb") as f:
+        for chunk in resp.iter_content(chunk_size=256 * 1024):
+            if not chunk:
+                continue
+            f.write(chunk)
+            downloaded += len(chunk)
+            now = time.time()
+            if progress_callback and (now - last_emit > 0.3):
+                last_emit = now
+                elapsed = max(now - start_t, 0.001)
+                spd_str = f"{downloaded / elapsed / (1024 * 1024):.1f} MB/s"
+                pct = (downloaded / total_size * 100.0) if total_size > 0 else 55.0
+                progress_callback(min(pct, 96.0), spd_str)
+
+    if not os.path.exists(output_path) or os.path.getsize(output_path) < min_bytes:
+        if os.path.exists(output_path):
+            try:
+                os.remove(output_path)
+            except Exception:
+                pass
+        raise Exception("Tệp tải về bị rỗng hoặc quá nhỏ")
+
+    return True
+
+
+def _check_stream_reachable(url: str, headers: Optional[Dict[str, str]] = None) -> bool:
+    """Kiểm tra nhanh trong 5s xem URL CDN có cho phép server tải về (200/206) hay bị chặn IP (403)"""
+    req_headers = {"User-Agent": CHROME_UA, "Range": "bytes=0-1024"}
+    if headers:
+        req_headers.update(headers)
+    try:
+        r = creq.get(url, headers=req_headers, impersonate="chrome124", timeout=8)
+        ct = (r.headers.get("content-type") or "").lower()
+        return r.status_code in (200, 206) and "text/html" not in ct and len(r.content) > 0
+    except Exception:
+        return False
+
+
+def _merge_av_ffmpeg(video_path: str, audio_path: str, output_path: str) -> str:
+    """Ghép video và audio siêu tốc bằng stream copy (fallback aac nếu khác container)"""
+    cmd_copy = [
+        FFMPEG_EXE, "-y",
+        "-i", video_path,
+        "-i", audio_path,
+        "-c", "copy",
+        "-movflags", "+faststart",
+        output_path,
+    ]
+    p = subprocess.run(cmd_copy, capture_output=True, text=True)
+    if p.returncode != 0 or not verify_media_file(output_path, require_video=True):
+        cmd_aac = [
+            FFMPEG_EXE, "-y",
+            "-i", video_path,
+            "-i", audio_path,
+            "-c:v", "copy",
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            output_path,
+        ]
+        p2 = subprocess.run(cmd_aac, capture_output=True, text=True)
+        if p2.returncode != 0 or not verify_media_file(output_path, require_video=True):
+            raise Exception(f"FFmpeg không thể ghép luồng AV: {p2.stderr[-180:]}")
+    return output_path
+
+
+def _extract_mp3_ffmpeg(src_path: str, mp3_path: str) -> str:
+    cmd = [
+        FFMPEG_EXE, "-y",
+        "-i", src_path,
+        "-vn", "-c:a", "libmp3lame", "-ab", "320k", "-ar", "44100",
+        mp3_path,
+    ]
+    subprocess.run(cmd, capture_output=True, check=True)
+    return mp3_path
+
+
+def _cleanup_paths(*paths: str):
+    for p in paths:
+        if p and os.path.exists(p):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+
+def _target_max_height(quality: str) -> int:
+    q = (quality or "1080p").lower()
+    if q == "720p":
+        return 720
+    if q in ("4k", "2k", "best"):
+        return 2160
+    return 1080
+
+
+# ==================== YOUTUBE COOKIE-FREE ENGINES ====================
+
+def _yt_try_clipto(
+    url: str,
+    task_id: int,
+    format_type: str,
+    quality: str,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """Tầng YouTube Clipto API: Trích xuất trực tiếp 1080p/4K/720p/Audio không cần Cookie"""
+    if progress_callback:
+        progress_callback(12.0, "Kết nối Engine Clipto...")
+
+    r = creq.post(
+        "https://www.clipto.com/api/youtube",
+        json={"url": url},
+        headers={
+            "Origin": "https://www.clipto.com",
+            "Referer": "https://www.clipto.com/media-downloader/youtube-downloader",
+        },
+        impersonate="chrome124",
+        timeout=14,
+    )
+    if r.status_code != 200:
+        raise Exception(f"Clipto HTTP {r.status_code}")
+    data = r.json()
+    if not data.get("success") or not data.get("medias"):
+        raise Exception("Clipto không trả về danh sách stream")
+
+    title = data.get("title") or f"YouTube_{task_id}"
+    author = data.get("author") or "YouTube"
+    thumbnail = data.get("thumbnail") or ""
+    duration = int(data.get("duration") or 0)
+    medias = data.get("medias", [])
+    clean_name = _safe_filename(title, 60)
+
+    if format_type == "audio" or quality == "audio":
+        auds = [m for m in medias if m.get("type") == "audio" and m.get("url")]
+        if not auds:
+            auds = [m for m in medias if m.get("is_audio") and m.get("url")]
+        auds.sort(key=lambda m: int(m.get("bitrate") or 0), reverse=True)
+        for cand in auds[:3]:
+            if not _check_stream_reachable(cand["url"]):
+                continue
+            tmp_a = os.path.join(AUDIOS_DIR, f"tmp_clp_{task_id}.m4a")
+            out_mp3 = os.path.join(AUDIOS_DIR, f"audio_{task_id}_{clean_name}.mp3")
+            try:
+                download_stream_curl(cand["url"], tmp_a, progress_callback=progress_callback, min_bytes=5000)
+                _extract_mp3_ffmpeg(tmp_a, out_mp3)
+                if progress_callback:
+                    progress_callback(100.0, "Hoàn tất")
+                return {
+                    "title": title, "author": author, "thumbnail": thumbnail,
+                    "duration": duration, "file_path": out_mp3,
+                    "file_size": os.path.getsize(out_mp3), "platform": "youtube",
+                }
+            finally:
+                _cleanup_paths(tmp_a)
+        raise Exception("Clipto audio stream bị chặn hoặc không khả dụng")
+
+    max_h = _target_max_height(quality)
+    # Ưu tiên video MP4 (tránh AV1/VP9 nặng RAM trên Cloud trừ khi 4K), lọc theo chiều cao <= max_h
+    videos = [m for m in medias if m.get("type") == "video" and m.get("url")]
+    mp4_videos = [m for m in videos if m.get("extension") == "mp4"] or videos
+    within_limit = [m for m in mp4_videos if int(m.get("height") or 0) <= max_h and int(m.get("height") or 0) > 0]
+    pool = within_limit or mp4_videos
+    pool.sort(key=lambda m: (int(m.get("height") or 0), 1 if m.get("is_audio") else 0, int(m.get("bitrate") or 0)), reverse=True)
+
+    auds = [m for m in medias if m.get("type") == "audio" and m.get("url")]
+    auds.sort(key=lambda m: (1 if "mp4" in (m.get("mimeType") or "") else 0, int(m.get("bitrate") or 0)), reverse=True)
+
+    out_mp4 = os.path.join(VIDEOS_DIR, f"video_{task_id}_{clean_name}.mp4")
+
+    for v in pool[:4]:
+        v_url = v["url"]
+        if not _check_stream_reachable(v_url):
+            continue
+        if v.get("is_audio"):
+            download_stream_curl(v_url, out_mp4, progress_callback=progress_callback)
+            if verify_media_file(out_mp4, require_video=True):
+                if progress_callback:
+                    progress_callback(100.0, "Hoàn tất")
+                return {
+                    "title": title, "author": author, "thumbnail": thumbnail,
+                    "duration": duration, "file_path": out_mp4,
+                    "file_size": os.path.getsize(out_mp4), "platform": "youtube",
+                }
+            _cleanup_paths(out_mp4)
+        else:
+            for a in auds[:2]:
+                if not _check_stream_reachable(a["url"]):
+                    continue
+                tmp_v = os.path.join(VIDEOS_DIR, f"tmp_clpv_{task_id}.mp4")
+                tmp_a = os.path.join(VIDEOS_DIR, f"tmp_clpa_{task_id}.m4a")
+                try:
+                    download_stream_curl(v_url, tmp_v, progress_callback=progress_callback)
+                    if progress_callback:
+                        progress_callback(88.0, "Đang tải âm thanh gốc...")
+                    download_stream_curl(a["url"], tmp_a, min_bytes=5000)
+                    if progress_callback:
+                        progress_callback(94.0, "Đang ghép video Full HD...")
+                    _merge_av_ffmpeg(tmp_v, tmp_a, out_mp4)
+                    if progress_callback:
+                        progress_callback(100.0, "Hoàn tất")
+                    return {
+                        "title": title, "author": author, "thumbnail": thumbnail,
+                        "duration": duration, "file_path": out_mp4,
+                        "file_size": os.path.getsize(out_mp4), "platform": "youtube",
+                    }
+                finally:
+                    _cleanup_paths(tmp_v, tmp_a)
+
+    raise Exception("Clipto video stream không thể truy cập trực tiếp từ IP máy chủ")
+
+
+def _get_invidious_instances() -> List[str]:
+    """Lấy và cache danh sách các node Invidious đang hoạt động"""
+    now = time.time()
+    if now - _INVIDIOUS_CACHE["fetched_at"] < 3600 and _INVIDIOUS_CACHE["instances"]:
+        return _INVIDIOUS_CACHE["instances"]
+
+    discovered = list(DEFAULT_INVIDIOUS_INSTANCES)
+    try:
+        r = requests.get(
+            "https://raw.githubusercontent.com/iv-org/documentation/master/docs/instances.md",
+            timeout=6,
+        )
+        if r.status_code == 200:
+            hosts = re.findall(r"https://[a-zA-Z0-9.-]+", r.text)
+            for h in hosts:
+                if h not in discovered and not any(
+                    bad in h for bad in ("github", "wikipedia", "invidious.io", "uptime.", "api.invidious", "git.", "docs.", "matrix.")
+                ):
+                    discovered.append(h)
+    except Exception:
+        pass
+
+    _INVIDIOUS_CACHE["instances"] = discovered
+    _INVIDIOUS_CACHE["fetched_at"] = now
+    return discovered
+
+
+def _parse_resolution_height(fmt: dict) -> int:
+    for key in ("resolution", "qualityLabel", "quality"):
+        val = str(fmt.get(key) or "")
+        m = re.search(r"(\d{3,4})", val)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def _yt_try_invidious(
+    vid: str,
+    task_id: int,
+    format_type: str,
+    quality: str,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Tầng YouTube Invidious Proxy (?local=true):
+    Tải video & audio qua Proxy của node Invidious (miễn nhiễm 100% chặn IP Cloud/AWS HTTP 429).
+    """
+    if progress_callback:
+        progress_callback(16.0, "Kết nối cụm máy chủ Proxy YouTube...")
+
+    instances = _get_invidious_instances()
+    last_err = None
+
+    for inst in instances[:6]:
+        try:
+            r = creq.get(f"{inst}/api/v1/videos/{vid}", impersonate="chrome124", timeout=9)
+            if r.status_code != 200:
+                continue
+            data = r.json()
+            afs = data.get("adaptiveFormats", [])
+            fs = data.get("formatStreams", [])
+            if not afs and not fs:
+                continue
+
+            title = data.get("title") or f"YouTube_{vid}"
+            author = data.get("author") or "YouTube"
+            thumbs = data.get("videoThumbnails") or []
+            thumbnail = thumbs[0].get("url", "") if thumbs else f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"
+            duration = int(data.get("lengthSeconds") or 0)
+            clean_name = _safe_filename(title, 60)
+
+            if format_type == "audio" or quality == "audio":
+                auds = [f for f in afs if "audio/" in (f.get("type") or "") and f.get("itag")]
+                auds.sort(key=lambda f: (1 if "audio/mp4" in (f.get("type") or "") else 0, int(f.get("bitrate") or 0)), reverse=True)
+                for a in auds[:2]:
+                    a_url = f"{inst}/latest_version?id={vid}&itag={a['itag']}&local=true"
+                    tmp_a = os.path.join(AUDIOS_DIR, f"tmp_inva_{task_id}.m4a")
+                    out_mp3 = os.path.join(AUDIOS_DIR, f"audio_{task_id}_{clean_name}.mp3")
+                    try:
+                        download_stream_curl(a_url, tmp_a, progress_callback=progress_callback, min_bytes=5000)
+                        _extract_mp3_ffmpeg(tmp_a, out_mp3)
+                        if progress_callback:
+                            progress_callback(100.0, "Hoàn tất")
+                        return {
+                            "title": title, "author": author, "thumbnail": thumbnail,
+                            "duration": duration, "file_path": out_mp3,
+                            "file_size": os.path.getsize(out_mp3), "platform": "youtube",
+                        }
+                    except Exception as e_dl:
+                        last_err = e_dl
+                    finally:
+                        _cleanup_paths(tmp_a)
+                continue
+
+            max_h = _target_max_height(quality)
+            mp4_vids = [f for f in afs if "video/mp4" in (f.get("type") or "") and f.get("itag")]
+            all_vids = mp4_vids or [f for f in afs if "video/" in (f.get("type") or "") and f.get("itag")]
+            within = [f for f in all_vids if 0 < _parse_resolution_height(f) <= max_h]
+            v_pool = within or all_vids
+            # Ưu tiên H.264 (avc1) để phát mượt trên mọi trình duyệt iOS/Android và stream-copy không lỗi
+            v_pool.sort(
+                key=lambda f: (
+                    _parse_resolution_height(f),
+                    1 if "avc1" in (f.get("type") or "").lower() else 0,
+                    int(f.get("bitrate") or 0),
+                ),
+                reverse=True,
+            )
+
+            auds = [f for f in afs if "audio/" in (f.get("type") or "") and f.get("itag")]
+            auds.sort(key=lambda f: (1 if "audio/mp4" in (f.get("type") or "") else 0, int(f.get("bitrate") or 0)), reverse=True)
+
+            out_mp4 = os.path.join(VIDEOS_DIR, f"video_{task_id}_{clean_name}.mp4")
+
+            if v_pool and auds:
+                for v_best in v_pool[:2]:
+                    v_url = f"{inst}/latest_version?id={vid}&itag={v_best['itag']}&local=true"
+                    a_best = auds[0]
+                    a_url = f"{inst}/latest_version?id={vid}&itag={a_best['itag']}&local=true"
+                    if not _check_stream_reachable(v_url):
+                        continue
+                    tmp_v = os.path.join(VIDEOS_DIR, f"tmp_invv_{task_id}.mp4")
+                    tmp_a = os.path.join(VIDEOS_DIR, f"tmp_inva_{task_id}.m4a")
+                    try:
+                        download_stream_curl(v_url, tmp_v, progress_callback=progress_callback, timeout=120)
+                        if progress_callback:
+                            progress_callback(88.0, "Đang đồng bộ âm thanh...")
+                        download_stream_curl(a_url, tmp_a, min_bytes=5000, timeout=60)
+                        if progress_callback:
+                            progress_callback(95.0, "Đang ghép video HD...")
+                        _merge_av_ffmpeg(tmp_v, tmp_a, out_mp4)
+                        if progress_callback:
+                            progress_callback(100.0, "Hoàn tất")
+                        return {
+                            "title": title, "author": author, "thumbnail": thumbnail,
+                            "duration": duration, "file_path": out_mp4,
+                            "file_size": os.path.getsize(out_mp4), "platform": "youtube",
+                        }
+                    finally:
+                        _cleanup_paths(tmp_v, tmp_a)
+
+            # Fallback formatStreams muxed sẵn
+            if fs:
+                fs.sort(key=_parse_resolution_height, reverse=True)
+                f_url = f"{inst}/latest_version?id={vid}&itag={fs[0]['itag']}&local=true"
+                download_stream_curl(f_url, out_mp4, progress_callback=progress_callback, timeout=120)
+                if verify_media_file(out_mp4, require_video=True):
+                    if progress_callback:
+                        progress_callback(100.0, "Hoàn tất")
+                    return {
+                        "title": title, "author": author, "thumbnail": thumbnail,
+                        "duration": duration, "file_path": out_mp4,
+                        "file_size": os.path.getsize(out_mp4), "platform": "youtube",
+                    }
+                _cleanup_paths(out_mp4)
+        except Exception as e_inst:
+            last_err = e_inst
+            continue
+
+    raise Exception(f"Cụm Invidious tạm bận ({last_err})")
+
+
+def _yt_try_cnvmp3(
+    vid: str,
+    task_id: int,
+    format_type: str,
+    quality: str,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """Tầng YouTube CnvMP3 Converter Cloud: Chuyển đổi MP4/MP3 qua cụm apio*.minecnv.com không cần Cookie"""
+    if progress_callback:
+        progress_callback(20.0, "Đang giải mã luồng YouTube Cloud...")
+
+    s = creq.Session(impersonate="chrome124")
+    home = s.get("https://cnvmp3.com/", timeout=12)
+    ref_url = home.url or "https://cnvmp3.com/"
+    watch_url = f"https://www.youtube.com/watch?v={vid}"
+
+    title = f"YouTube_{vid}"
+    try:
+        meta = s.post(
+            "https://cnvmp3.com/get_video_data.php",
+            json={"url": watch_url, "token": "1234"},
+            headers={"Referer": ref_url, "Origin": "https://cnvmp3.com"},
+            timeout=12,
+        )
+        if meta.status_code == 200 and meta.json().get("title"):
+            title = meta.json()["title"]
+    except Exception:
+        pass
+
+    clean_name = _safe_filename(title, 60)
+    is_audio = (format_type == "audio" or quality == "audio")
+    q_param = 0 if is_audio else (720 if quality == "720p" else 1080)
+
+    if progress_callback:
+        progress_callback(40.0, "Đang xử lý tệp tải về...")
+
+    res = s.post(
+        "https://cnvmp3.com/download_video_ucep.php",
+        json={
+            "url": watch_url,
+            "quality": q_param,
+            "title": f"yt_{vid}",
+            "formatValue": 1 if is_audio else 0,
+        },
+        headers={"Referer": ref_url, "Origin": "https://cnvmp3.com"},
+        timeout=45,
+    )
+    if res.status_code != 200:
+        raise Exception(f"CnvMP3 HTTP {res.status_code}")
+
+    js = res.json()
+    dl_link = js.get("download_link")
+    if not dl_link:
+        raise Exception(js.get("error") or "CnvMP3 không tạo được liên kết tải")
+
+    out_dir = AUDIOS_DIR if is_audio else VIDEOS_DIR
+    ext = "mp3" if is_audio else "mp4"
+    out_file = os.path.join(out_dir, f"{'audio' if is_audio else 'video'}_{task_id}_{clean_name}.{ext}")
+
+    # Bắt buộc kèm Referer của trang chủ cnvmp3.com để minecnv CDN nhả file nhị phân thật
+    download_stream_curl(
+        dl_link,
+        out_file,
+        headers={"Referer": ref_url},
+        progress_callback=progress_callback,
+        min_bytes=5000 if is_audio else 15000,
+        timeout=120,
+    )
+    if not verify_media_file(out_file, require_video=not is_audio, min_bytes=5000 if is_audio else 15000):
+        _cleanup_paths(out_file)
+        raise Exception("Tệp từ CnvMP3 không hợp lệ")
+
+    if progress_callback:
+        progress_callback(100.0, "Hoàn tất")
+
+    return {
+        "title": title,
+        "author": "YouTube",
+        "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+        "duration": 0,
+        "file_path": out_file,
+        "file_size": os.path.getsize(out_file),
+        "platform": "youtube",
+    }
+
+
+def download_youtube_cookie_free_waterfall(
+    url: str,
+    task_id: int,
+    format_type: str = "video",
+    quality: str = "1080p",
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Hệ thống giải mã YouTube đa tầng KHÔNG CẦN COOKIE:
+    Clipto HD/4K -> Invidious Proxy Pool (miễn nhiễm 429) -> CnvMP3 Cloud Converter.
+    """
+    vid = extract_youtube_id(url)
+    if not vid:
+        raise Exception("Không nhận diện được ID video YouTube")
+
+    errors = []
+    for name, fn in (
+        ("Clipto", lambda: _yt_try_clipto(url, task_id, format_type, quality, progress_callback)),
+        ("InvidiousProxy", lambda: _yt_try_invidious(vid, task_id, format_type, quality, progress_callback)),
+        ("CnvMP3", lambda: _yt_try_cnvmp3(vid, task_id, format_type, quality, progress_callback)),
+    ):
+        try:
+            print(f"[YouTubeBypass] Đang thử tầng {name} cho {vid}...")
+            return fn()
+        except Exception as e:
+            print(f"[YouTubeBypass] Tầng {name} bỏ qua ({str(e)[:120]})")
+            errors.append(f"{name}: {str(e)[:80]}")
+
+    raise Exception("Không thể trích xuất YouTube qua các máy chủ dự phòng: " + " | ".join(errors[:2]))
+
+
+def extract_youtube_playlist_cookie_free(url: str, max_items: int = 30) -> Dict[str, Any]:
+    """Bóc tách danh sách Playlist/Channel YouTube không cần Cookie qua Invidious API + RSS + HTML"""
+    list_m = re.search(r"[?&]list=([a-zA-Z0-9_-]+)", url)
+    if list_m:
+        list_id = list_m.group(1)
+        for inst in _get_invidious_instances()[:4]:
+            try:
+                r = creq.get(f"{inst}/api/v1/playlists/{list_id}", impersonate="chrome124", timeout=10)
+                if r.status_code == 200:
+                    d = r.json()
+                    vids = d.get("videos") or []
+                    if vids:
+                        return {
+                            "title": d.get("title") or "YouTube Playlist",
+                            "uploader": d.get("author") or "YouTube",
+                            "count": len(vids[:max_items]),
+                            "videos": [
+                                {
+                                    "url": f"https://www.youtube.com/watch?v={v['videoId']}",
+                                    "title": v.get("title") or "Video",
+                                    "thumbnail": f"https://i.ytimg.com/vi/{v['videoId']}/hqdefault.jpg",
+                                    "duration": int(v.get("lengthSeconds") or 0),
+                                }
+                                for v in vids[:max_items]
+                                if v.get("videoId")
+                            ],
+                        }
+            except Exception:
+                continue
+
+    # Thử quét nhanh HTML / Jina cho kênh hoặc playlist
+    try:
+        r = creq.get(url, impersonate="chrome124", timeout=10)
+        html = r.text
+        if "Sign in to confirm" in html or len(html) < 5000:
+            html = requests.get(f"https://r.jina.ai/{url}", headers={"x-respond-with": "html"}, timeout=15).text
+        ids = list(dict.fromkeys(re.findall(r'"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"', html)))
+        if ids:
+            t_m = re.search(r"<title>(.*?)</title>", html)
+            title = html_lib.unescape(t_m.group(1)).replace(" - YouTube", "").strip() if t_m else "YouTube Videos"
+            return {
+                "title": title,
+                "uploader": "YouTube",
+                "count": len(ids[:max_items]),
+                "videos": [
+                    {
+                        "url": f"https://www.youtube.com/watch?v={vid}",
+                        "title": f"Video {vid}",
+                        "thumbnail": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                        "duration": 0,
+                    }
+                    for vid in ids[:max_items]
+                ],
+            }
+    except Exception:
+        pass
+
+    raise Exception("Không thể bóc tách danh sách video YouTube")
+
+
+# ==================== FACEBOOK & SOCIAL COOKIE-FREE ENGINES ====================
+
+def _clean_meta_url(raw_u: str) -> str:
+    u = raw_u.replace(r"\/", "/").replace(r"\u0026", "&").replace("&amp;", "&")
+    u = re.split(r'\\u003[cC]|<|"|\'|&quot;|&lt;', u)[0]
+    try:
+        if "\\u" in u:
+            u = u.encode("utf-8").decode("unicode_escape")
+    except Exception:
+        pass
+    return u.strip()
+
+
+def _finalize_video_or_audio(
+    src_video_url: str,
+    task_id: int,
+    title: str,
+    author: str,
+    thumbnail: str,
+    platform: str,
+    format_type: str,
+    quality: str,
+    headers: Optional[Dict[str, str]] = None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    clean_name = _safe_filename(title, 50)
+    is_audio = (format_type == "audio" or quality == "audio")
+
+    if is_audio:
+        tmp_v = os.path.join(VIDEOS_DIR, f"tmp_{platform}_{task_id}.mp4")
+        out_mp3 = os.path.join(AUDIOS_DIR, f"audio_{task_id}_{clean_name}.mp3")
+        try:
+            download_stream_curl(src_video_url, tmp_v, headers=headers, progress_callback=progress_callback)
+            if progress_callback:
+                progress_callback(92.0, "Đang tách nhạc MP3 320k...")
+            _extract_mp3_ffmpeg(tmp_v, out_mp3)
+            if progress_callback:
+                progress_callback(100.0, "Hoàn tất")
+            return {
+                "title": title, "author": author, "thumbnail": thumbnail, "duration": 0,
+                "file_path": out_mp3, "file_size": os.path.getsize(out_mp3), "platform": platform,
+            }
+        finally:
+            _cleanup_paths(tmp_v)
+
+    out_mp4 = os.path.join(VIDEOS_DIR, f"video_{task_id}_{clean_name}.mp4")
+    download_stream_curl(src_video_url, out_mp4, headers=headers, progress_callback=progress_callback)
+    if not verify_media_file(out_mp4, require_video=True):
+        _cleanup_paths(out_mp4)
+        raise Exception("Luồng MP4 tải về không hợp lệ")
+
+    if progress_callback:
+        progress_callback(100.0, "Hoàn tất")
+
+    return {
+        "title": title, "author": author, "thumbnail": thumbnail, "duration": 0,
+        "file_path": out_mp4, "file_size": os.path.getsize(out_mp4), "platform": platform,
+    }
+
+
+def _fb_try_plugin_embed(
+    url: str,
+    task_id: int,
+    format_type: str,
+    quality: str,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Tầng Facebook Plugin Embed & Mobile Scraper (KHÔNG CẦN COOKIE):
+    Dùng facebook.com/plugins/video.php (widget nhúng công khai không cần đăng nhập) + r.jina.ai fallback.
+    """
+    if progress_callback:
+        progress_callback(15.0, "Bóc tách trực tiếp luồng Facebook HD...")
+
+    embed_url = f"https://www.facebook.com/plugins/video.php?href={urllib.parse.quote(url)}&show_text=false"
+    mobile_url = re.sub(r"https?://(?:www\.|web\.)?facebook\.com", "https://m.facebook.com", url)
+
+    html_sources = []
+    try:
+        r = creq.get(embed_url, headers={"Accept-Language": "en-US,en;q=0.9"}, impersonate="chrome124", timeout=12)
+        if r.status_code == 200 and len(r.text) > 5000:
+            html_sources.append(r.text)
+    except Exception:
+        pass
+
+    if not html_sources:
+        try:
+            rj = requests.get(f"https://r.jina.ai/{embed_url}", headers={"x-respond-with": "html"}, timeout=15)
+            if rj.status_code == 200 and len(rj.text) > 5000:
+                html_sources.append(rj.text)
+        except Exception:
+            pass
+
+    if not html_sources:
+        try:
+            rm = creq.get(
+                mobile_url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+                impersonate="chrome124",
+                timeout=12,
+            )
+            if rm.status_code == 200:
+                html_sources.append(rm.text)
+        except Exception:
+            pass
+
+    for raw_html in html_sources:
+        norm = raw_html.replace('\\"', '"')
+        hd_list = re.findall(
+            r'(?:browser_native_hd_url|playable_url_quality_hd|hd_src_no_ratelimit|hd_src)["\s:=]+["\'](https?://[^"\']+)["\']',
+            norm,
+        )
+        sd_list = re.findall(
+            r'(?:browser_native_sd_url|playable_url|sd_src_no_ratelimit|sd_src)["\s:=]+["\'](https?://[^"\']+)["\']',
+            norm,
+        )
+        fbcdn_list = re.findall(
+            r'https?:[\\/]+[a-zA-Z0-9.-]+\.fbcdn\.net[\\/][^"\'\s<>]+\.mp4[^"\'\s<>]*',
+            norm,
+        )
+
+        candidates = []
+        ordered = (sd_list + hd_list) if quality == "720p" and sd_list and not hd_list else (hd_list + sd_list)
+        for u in ordered + fbcdn_list:
+            cu = _clean_meta_url(u)
+            if "audio" not in cu.lower() and cu not in candidates and cu.startswith("http"):
+                candidates.append(cu)
+
+        t_m = re.search(r"<title>(.*?)</title>", raw_html, re.DOTALL)
+        title = html_lib.unescape(t_m.group(1)).replace("| Facebook", "").strip() if t_m else f"Facebook_{task_id}"
+        title = re.sub(r"\s+", " ", title).strip() or f"Facebook_{task_id}"
+
+        for cand in candidates[:4]:
+            if not _check_stream_reachable(cand):
+                continue
+            return _finalize_video_or_audio(
+                cand, task_id, title, "Facebook", "", "facebook", format_type, quality,
+                progress_callback=progress_callback,
+            )
+
+    raise Exception("Plugin Embed không tìm thấy stream công khai")
+
+
+def _fb_try_fdownloader(
+    url: str,
+    task_id: int,
+    format_type: str,
+    quality: str,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """Tầng Facebook FDownloader API (v3.fdownloader.net -> dl.snapcdn.app): Tải HD/SD không cần Cookie"""
+    if progress_callback:
+        progress_callback(22.0, "Kết nối máy chủ FDownloader HD...")
+
+    r = creq.post(
+        "https://v3.fdownloader.net/api/ajaxSearch",
+        data={
+            "k_exp": "", "k_token": "",
+            "q": url, "lang": "en", "web": "fdownloader.net", "v": "v2", "w": "",
+        },
+        headers={"Origin": "https://fdownloader.net", "Referer": "https://fdownloader.net/"},
+        impersonate="chrome124",
+        timeout=15,
+    )
+    if r.status_code != 200:
+        raise Exception(f"FDownloader HTTP {r.status_code}")
+
+    js = r.json()
+    html_d = js.get("data", "")
+    if not html_d:
+        mess = re.sub(r"<[^>]+>", "", js.get("mess") or "")
+        raise Exception(mess or "FDownloader không tìm thấy liên kết video")
+
+    rows = re.findall(
+        r'<td class="video-quality">([^<]+)</td>[\s\S]*?href="(https://[^"]+)"',
+        html_d,
+    )
+    links = [u for _, u in rows] or re.findall(r'href="(https://dl\.snapcdn\.app/[^"]+)"', html_d)
+    if not links:
+        raise Exception("FDownloader không có liên kết tải trực tiếp")
+
+    # Sắp xếp ưu tiên 1080p / HD nếu muốn nét tối đa, hoặc 720p nếu chọn 720p
+    if quality == "720p" and len(rows) > 1:
+        preferred = [u for lbl, u in rows if "720" in lbl] + [u for _, u in rows]
+    else:
+        preferred = [u for lbl, u in rows if any(k in lbl.lower() for k in ("1080", "hd", "720"))] + links
+
+    t_m = re.search(r"<h3[^>]*>(.*?)</h3>", html_d, re.DOTALL)
+    title = html_lib.unescape(re.sub(r"<[^>]+>", "", t_m.group(1))).strip() if t_m else f"Facebook_{task_id}"
+    title = title or f"Facebook_{task_id}"
+
+    thumb_m = re.search(r'<div class="thumbnail"[\s\S]*?<img[^>]+src="([^"]+)"', html_d)
+    thumbnail = html_lib.unescape(thumb_m.group(1)) if thumb_m else ""
+
+    for link in preferred:
+        clean_link = html_lib.unescape(link)
+        if not _check_stream_reachable(clean_link):
+            continue
+        return _finalize_video_or_audio(
+            clean_link, task_id, title, "Facebook", thumbnail, "facebook", format_type, quality,
+            progress_callback=progress_callback,
+        )
+
+    raise Exception("Liên kết FDownloader không thể tải về")
+
+
+def try_cnv_fetch_universal(
+    url: str,
+    task_id: int,
+    platform: str,
+    format_type: str,
+    quality: str,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Engine dự phòng đa nền tảng (Facebook, TikTok, Instagram, Twitter/X, Reddit, Twitch)
+    qua cnvmp3.com/fetch.php — 100% không cần Cookie.
+    """
+    if progress_callback:
+        progress_callback(28.0, f"Đang tải {platform.title()} qua luồng CDN sạch...")
+
+    s = creq.Session(impersonate="chrome124")
+    h = s.get("https://cnvmp3.com/", timeout=12)
+    ref_url = h.url or "https://cnvmp3.com/"
+
+    res = s.post(
+        "https://cnvmp3.com/fetch.php",
+        json={
+            "url": url,
+            "downloadMode": "audio" if (format_type == "audio" or quality == "audio") else "auto",
+            "filenameStyle": "basic",
+            "audioBitrate": "128",
+        },
+        headers={"Referer": ref_url, "Origin": "https://cnvmp3.com", "Accept": "application/json"},
+        timeout=18,
+    )
+    if res.status_code != 200:
+        raise Exception(f"CnvFetch HTTP {res.status_code}")
+
+    js = res.json()
+    status = js.get("status")
+    target_url = None
+    if status in ("redirect", "tunnel", "stream") and js.get("url"):
+        target_url = js["url"]
+    elif status == "picker" and js.get("picker"):
+        vids = [p.get("url") for p in js["picker"] if p.get("type") == "video" and p.get("url")]
+        target_url = vids[0] if vids else js["picker"][0].get("url")
+
+    if not target_url:
+        err_code = (js.get("error") or {}).get("code") or js.get("error") or "Không có link"
+        raise Exception(f"CnvFetch từ chối: {err_code}")
+
+    title = js.get("filename") or f"{platform.title()}_{task_id}"
+    title = os.path.splitext(title)[0]
+    return _finalize_video_or_audio(
+        target_url, task_id, title, platform.title(), "", platform, format_type, quality,
+        headers={"Referer": ref_url},
+        progress_callback=progress_callback,
+    )
+
+
+def download_facebook_cookie_free_waterfall(
+    urls_to_try: List[str],
+    task_id: int,
+    format_type: str = "video",
+    quality: str = "1080p",
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Hệ thống giải mã Facebook đa tầng 100% KHÔNG CẦN COOKIE:
+    FDownloader CDN -> Plugin Embed / Jina Proxy -> CnvMP3 Multi-Fetch.
+    """
+    errors = []
+    for cand_url in urls_to_try:
+        for name, fn in (
+            ("FDownloader", lambda u=cand_url: _fb_try_fdownloader(u, task_id, format_type, quality, progress_callback)),
+            ("PluginEmbed", lambda u=cand_url: _fb_try_plugin_embed(u, task_id, format_type, quality, progress_callback)),
+            ("CnvFetch", lambda u=cand_url: try_cnv_fetch_universal(u, task_id, "facebook", format_type, quality, progress_callback)),
+        ):
+            try:
+                print(f"[FacebookBypass] Đang thử {name} với: {cand_url[:80]}")
+                return fn()
+            except Exception as e:
+                print(f"[FacebookBypass] {name} bỏ qua ({str(e)[:120]})")
+                errors.append(f"{name}: {str(e)[:80]}")
+
+    raise Exception(" | ".join(errors[:3]) or "Không thể trích xuất video Facebook công khai")
