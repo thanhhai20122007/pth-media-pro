@@ -1226,15 +1226,15 @@
                     </div>
                 </div>
 
-                <!-- Stage 2: Before / After Split Comparison -->
+                <!-- Stage 2: Result Preview & Comparison Stage -->
                 <div id="aiWmCompareStage" class="hidden space-y-2.5">
                     <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
                         <span id="aiWmResultBadge" class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold">
-                            ✅ Đã xóa logo sạch sẽ! Kéo thanh giữa để so sánh Trước &amp; Sau
+                            ✅ Đã xóa logo! Xem trước kết quả bên dưới trước khi tải về
                         </span>
-                        <div class="flex items-center space-x-2">
+                        <div class="flex flex-wrap items-center gap-1.5">
                             <button type="button" onclick="backToAiWmEditor()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold transition">
-                                <i class="fa-solid fa-pen-to-square mr-1"></i>Sửa lại vùng chọn
+                                <i class="fa-solid fa-pen-to-square mr-1"></i>Sửa vùng chọn
                             </button>
                             <button type="button" onclick="useCleanedAsInput()" class="px-2.5 py-1 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-semibold transition">
                                 <i class="fa-solid fa-layer-group mr-1"></i>Xóa tiếp vùng khác
@@ -1242,7 +1242,39 @@
                         </div>
                     </div>
 
-                    <div class="relative bg-slate-950 border border-slate-800 rounded-xl flex items-center justify-center overflow-hidden p-2">
+                    <!-- Preview Mode Bar -->
+                    <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-800/70 border border-slate-700/80 rounded-xl p-2 text-xs">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                            <button type="button" id="aiWmViewCleanBtn" onclick="setAiWmPreviewMode('clean')" class="px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold shadow transition">
+                                <i class="fa-regular fa-image mr-1"></i>Xem Ảnh Đã Xóa
+                            </button>
+                            <button type="button" id="aiWmViewSplitBtn" onclick="setAiWmPreviewMode('split')" class="px-2.5 py-1 rounded-lg bg-slate-900 text-slate-300 hover:text-white border border-slate-700 font-semibold transition">
+                                <i class="fa-solid fa-left-right mr-1"></i>Kéo Trước / Sau
+                            </button>
+                            <button type="button" id="aiWmViewSideBtn" onclick="setAiWmPreviewMode('side')" class="px-2.5 py-1 rounded-lg bg-slate-900 text-slate-300 hover:text-white border border-slate-700 font-semibold transition">
+                                <i class="fa-solid fa-table-columns mr-1"></i>Đặt Cạnh Nhau
+                            </button>
+                        </div>
+                        <div class="flex items-center gap-1.5">
+                            <button type="button" id="aiWmHoldOrigBtn" class="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/30 font-semibold select-none touch-none transition" title="Nhấn giữ để so sánh nhanh với ảnh gốc">
+                                <i class="fa-regular fa-eye mr-1"></i>Giữ xem ảnh gốc
+                            </button>
+                            <button type="button" onclick="openAiWmLightbox()" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-700 text-cyan-300 border border-slate-700 font-semibold transition" title="Phóng to toàn màn hình để soi chi tiết vùng vừa xóa">
+                                <i class="fa-solid fa-magnifying-glass-plus mr-1"></i>Phóng to
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- Mode A: Full Clean Preview (Default) -->
+                    <div id="aiWmCleanView" class="relative bg-slate-950 border border-slate-800 rounded-xl flex items-center justify-center overflow-hidden p-2">
+                        <div class="relative inline-block max-w-full max-h-[55vh] select-none rounded-lg overflow-hidden">
+                            <img id="aiWmCleanPreviewImg" onclick="openAiWmLightbox()" class="block max-w-full max-h-[55vh] object-contain cursor-zoom-in rounded-lg" alt="Xem trước ảnh đã xóa logo">
+                            <span id="aiWmCleanPeekLabel" class="absolute top-2 left-2 px-2.5 py-0.5 rounded-md bg-emerald-600/90 text-white text-[10px] font-bold shadow pointer-events-none">ẢNH ĐÃ XÓA LOGO</span>
+                        </div>
+                    </div>
+
+                    <!-- Mode B: Split Slider Comparison -->
+                    <div id="aiWmSplitView" class="hidden relative bg-slate-950 border border-slate-800 rounded-xl flex items-center justify-center overflow-hidden p-2">
                         <div id="aiWmCompareWrap" class="relative inline-block max-w-full max-h-[55vh] select-none overflow-hidden rounded-lg">
                             <img id="aiWmBeforeImg" class="block max-w-full max-h-[55vh] object-contain pointer-events-none" alt="Ảnh gốc">
                             <div id="aiWmAfterClip" class="absolute inset-0 pointer-events-none" style="clip-path: inset(0 0 0 50%);">
@@ -1256,6 +1288,18 @@
                             <span class="absolute top-2 left-2 px-2 py-0.5 rounded bg-slate-950/80 text-rose-300 text-[10px] font-bold pointer-events-none">TRƯỚC</span>
                             <span class="absolute top-2 right-2 px-2 py-0.5 rounded bg-slate-950/80 text-emerald-300 text-[10px] font-bold pointer-events-none">SAU XÓA</span>
                             <input type="range" id="aiWmSplitSlider" min="0" max="100" value="50" oninput="updateAiWmSplit(this.value)" class="absolute inset-0 w-full h-full opacity-0 cursor-ew-resize m-0">
+                        </div>
+                    </div>
+
+                    <!-- Mode C: Side-by-Side Comparison -->
+                    <div id="aiWmSideView" class="hidden grid grid-cols-1 sm:grid-cols-2 gap-2.5 bg-slate-950 border border-slate-800 rounded-xl p-2.5">
+                        <div class="relative bg-slate-900/70 rounded-lg overflow-hidden flex items-center justify-center p-1 border border-slate-800">
+                            <img id="aiWmSideBeforeImg" class="max-w-full max-h-[48vh] object-contain rounded" alt="Ảnh gốc">
+                            <span class="absolute top-2 left-2 px-2 py-0.5 rounded bg-slate-950/85 text-rose-300 text-[10px] font-bold">ẢNH GỐC (CÓ LOGO)</span>
+                        </div>
+                        <div class="relative bg-slate-900/70 rounded-lg overflow-hidden flex items-center justify-center p-1 border border-emerald-500/30">
+                            <img id="aiWmSideAfterImg" onclick="openAiWmLightbox()" class="max-w-full max-h-[48vh] object-contain rounded cursor-zoom-in" alt="Ảnh đã xóa logo">
+                            <span class="absolute top-2 left-2 px-2 py-0.5 rounded bg-emerald-600/90 text-white text-[10px] font-bold">ĐÃ XÓA LOGO</span>
                         </div>
                     </div>
                 </div>
@@ -1273,12 +1317,23 @@
                         </a>
                         <button type="button" id="btnAiWmProcess" onclick="submitAiWatermarkRemove()" class="px-5 py-2 rounded-xl bg-gradient-to-r from-fuchsia-500 to-indigo-600 hover:from-fuchsia-600 hover:to-indigo-700 text-white text-xs font-bold shadow-lg shadow-fuchsia-500/25 flex items-center space-x-1.5 transition active:scale-95">
                             <i class="fa-solid fa-wand-magic-sparkles"></i>
-                            <span>Xóa Logo Ngay</span>
+                            <span>Xóa Logo &amp; Xem Trước</span>
                         </button>
                     </div>
                 </div>
             </div>
         </div>
+    </div>
+
+    <!-- Fullscreen Zoom Lightbox for Cleaned Image -->
+    <div id="aiWmLightboxModal" onclick="if(event.target===this) closeModal('aiWmLightboxModal')" class="fixed inset-0 bg-slate-950/95 backdrop-blur-md z-[70] flex flex-col items-center justify-center p-3 hidden">
+        <div class="w-full max-w-6xl flex items-center justify-between pb-2 text-xs text-slate-300">
+            <span class="font-bold text-emerald-300"><i class="fa-solid fa-magnifying-glass-plus mr-1.5"></i>Xem trước ảnh sạch kích thước lớn (Bấm ra ngoài để đóng)</span>
+            <button type="button" onclick="closeModal('aiWmLightboxModal')" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-semibold">
+                <i class="fa-solid fa-xmark mr-1"></i>Đóng
+            </button>
+        </div>
+        <img id="aiWmLightboxImg" class="max-w-full max-h-[86vh] object-contain rounded-xl shadow-2xl border border-slate-800" alt="Xem phóng to ảnh đã xóa logo">
     </div>
 
     <!-- Notification Toast Container -->

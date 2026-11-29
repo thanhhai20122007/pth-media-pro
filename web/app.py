@@ -105,7 +105,7 @@ def get_build_id() -> str:
 
 
 SERVER_BUILD_ID = get_build_id()
-APP_VERSION = "V3.1 ULTRA"
+APP_VERSION = "V3.2 ULTRA"
 
 
 @app.middleware("http")

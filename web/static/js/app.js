@@ -1658,6 +1658,36 @@ function bindAiWmEventsOnce() {
         maskCanvas.addEventListener('pointerup', onAiWmPointerUp);
         maskCanvas.addEventListener('pointercancel', onAiWmPointerUp);
     }
+
+    const holdBtn = document.getElementById('aiWmHoldOrigBtn');
+    if (holdBtn) {
+        const showOrig = (e) => {
+            if (!aiWmState.origUrl) return;
+            e.preventDefault();
+            setAiWmPreviewMode('clean');
+            const img = document.getElementById('aiWmCleanPreviewImg');
+            const lbl = document.getElementById('aiWmCleanPeekLabel');
+            if (img) img.src = aiWmState.origUrl;
+            if (lbl) {
+                lbl.textContent = 'ẢNH GỐC (CÓ LOGO)';
+                lbl.className = 'absolute top-2 left-2 px-2.5 py-0.5 rounded-md bg-rose-600/90 text-white text-[10px] font-bold shadow pointer-events-none';
+            }
+        };
+        const showClean = () => {
+            if (!aiWmState.resultUrl) return;
+            const img = document.getElementById('aiWmCleanPreviewImg');
+            const lbl = document.getElementById('aiWmCleanPeekLabel');
+            if (img) img.src = aiWmState.resultUrl;
+            if (lbl) {
+                lbl.textContent = 'ẢNH ĐÃ XÓA LOGO';
+                lbl.className = 'absolute top-2 left-2 px-2.5 py-0.5 rounded-md bg-emerald-600/90 text-white text-[10px] font-bold shadow pointer-events-none';
+            }
+        };
+        holdBtn.addEventListener('pointerdown', showOrig);
+        holdBtn.addEventListener('pointerup', showClean);
+        holdBtn.addEventListener('pointerleave', showClean);
+        holdBtn.addEventListener('pointercancel', showClean);
+    }
 }
 
 function handleAiWmFileSelect(event) {
@@ -1952,13 +1982,36 @@ async function submitAiWatermarkRemove() {
         aiWmState.resultUrl = `${data.result_url}?t=${Date.now()}`;
         aiWmState.resultFilename = data.filename || 'clean_ai.png';
 
+        // Đợi tải xong ảnh kết quả rồi mới mở khung xem trước để không bị chớp trắng
+        await new Promise((resolve) => {
+            const pre = new Image();
+            pre.onload = resolve;
+            pre.onerror = resolve;
+            pre.src = aiWmState.resultUrl;
+        });
+
+        const cleanImg = document.getElementById('aiWmCleanPreviewImg');
         const beforeImg = document.getElementById('aiWmBeforeImg');
         const afterImg = document.getElementById('aiWmAfterImg');
+        const sideBefore = document.getElementById('aiWmSideBeforeImg');
+        const sideAfter = document.getElementById('aiWmSideAfterImg');
+
+        if (cleanImg) cleanImg.src = aiWmState.resultUrl;
         if (beforeImg) beforeImg.src = aiWmState.origUrl;
         if (afterImg) afterImg.src = aiWmState.resultUrl;
+        if (sideBefore) sideBefore.src = aiWmState.origUrl;
+        if (sideAfter) sideAfter.src = aiWmState.resultUrl;
+
+        const peekLbl = document.getElementById('aiWmCleanPeekLabel');
+        if (peekLbl) {
+            peekLbl.textContent = 'ẢNH ĐÃ XÓA LOGO';
+            peekLbl.className = 'absolute top-2 left-2 px-2.5 py-0.5 rounded-md bg-emerald-600/90 text-white text-[10px] font-bold shadow pointer-events-none';
+        }
 
         document.getElementById('aiWmEditorStage')?.classList.add('hidden');
         document.getElementById('aiWmCompareStage')?.classList.remove('hidden');
+        setAiWmPreviewMode('clean');
+        updateAiWmSplit(50);
 
         const dlLink = document.getElementById('aiWmDownloadLink');
         if (dlLink) {
@@ -1972,18 +2025,37 @@ async function submitAiWatermarkRemove() {
             : 'Tái tạo vân Shift-Map + FSR';
         const badge = document.getElementById('aiWmResultBadge');
         if (badge) {
-            badge.textContent = `✅ Xóa sạch hoàn tất (${modeDesc} • ${(data.elapsed_ms / 1000).toFixed(2)}s) — Kéo thanh giữa để so sánh!`;
+            badge.textContent = `✅ Đã xóa logo (${modeDesc} • ${(data.elapsed_ms / 1000).toFixed(2)}s) — Xem trước bên dưới trước khi tải!`;
         }
-        updateAiWmSplit(18);
-        showToast('✨ Đã xóa sạch logo và khôi phục nền ảnh!', 'success');
+        showToast('✨ Đã xóa sạch logo! Bạn có thể xem trước hoặc nhấn giữ so sánh trước khi tải.', 'success');
     } catch (e) {
         showToast('Lỗi mạng khi xử lý ảnh', 'error');
     } finally {
         if (btn) {
             btn.disabled = false;
-            btn.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles"></i><span>Xóa Logo Ngay</span>`;
+            btn.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles"></i><span>Xóa Logo &amp; Xem Trước</span>`;
         }
     }
+}
+
+function setAiWmPreviewMode(mode) {
+    const views = { clean: 'aiWmCleanView', split: 'aiWmSplitView', side: 'aiWmSideView' };
+    const btns = { clean: 'aiWmViewCleanBtn', split: 'aiWmViewSplitBtn', side: 'aiWmViewSideBtn' };
+    const activeCls = 'px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-bold shadow transition';
+    const idleCls = 'px-2.5 py-1 rounded-lg bg-slate-900 text-slate-300 hover:text-white border border-slate-700 font-semibold transition';
+
+    for (const k of Object.keys(views)) {
+        document.getElementById(views[k])?.classList.toggle('hidden', k !== mode);
+        const b = document.getElementById(btns[k]);
+        if (b) b.className = (k === mode ? activeCls : idleCls);
+    }
+}
+
+function openAiWmLightbox() {
+    if (!aiWmState.resultUrl) return;
+    const img = document.getElementById('aiWmLightboxImg');
+    if (img) img.src = aiWmState.resultUrl;
+    openModal('aiWmLightboxModal');
 }
 
 function updateAiWmSplit(val) {
