@@ -85,42 +85,71 @@ def decode_mask_bytes(mask_bytes: bytes, target_h: int, target_w: int) -> np.nda
     return np.where(gray > 40, 255, 0).astype(np.uint8)
 
 
+def _run_scaled_inpaint(
+    roi_bgr: np.ndarray,
+    mask_255: np.ndarray,
+    algo_fn,
+    max_dim: float = 220.0,
+    max_mask_area: float = 3200.0,
+) -> np.ndarray:
+    """Chạy thu gọn tỷ lệ hợp lý nếu vùng ROI/lỗ che quá lớn để bảo đảm tốc độ 2-5s trên CPU yếu Cloud"""
+    rh, rw = roi_bgr.shape[:2]
+    area = max(1, int(cv2.countNonZero(mask_255)))
+    scale = min(1.0, max_dim / max(rh, rw, 1), float(np.sqrt(max_mask_area / area)))
+    if scale >= 0.88:
+        return algo_fn(roi_bgr, mask_255)
+
+    scale = max(scale, 0.42)
+    nh, nw = max(24, int(round(rh * scale))), max(24, int(round(rw * scale)))
+    small_img = cv2.resize(roi_bgr, (nw, nh), interpolation=cv2.INTER_AREA)
+    small_mask = cv2.resize(mask_255, (nw, nh), interpolation=cv2.INTER_NEAREST)
+    small_mask = cv2.dilate(small_mask, np.ones((3, 3), np.uint8), iterations=1)
+    small_out = algo_fn(small_img, small_mask)
+    return cv2.resize(small_out, (rw, rh), interpolation=cv2.INTER_CUBIC)
+
+
 def _fsr_fast_roi(roi_bgr: np.ndarray, mask_255: np.ndarray) -> np.ndarray:
     """Frequency Selective Reconstruction (FSR_FAST) - tái tạo biên sắc nét không lem màu"""
-    if HAS_XPHOTO:
-        valid_mask = np.where(mask_255 > 127, 0, 255).astype(np.uint8)
-        dst = np.empty_like(roi_bgr)
-        cv2.xphoto.inpaint(roi_bgr, valid_mask, dst, cv2.xphoto.INPAINT_FSR_FAST)
-        return dst
-    return cv2.inpaint(roi_bgr, mask_255, 5, cv2.INPAINT_TELEA)
+    def _fn(im, m):
+        if HAS_XPHOTO:
+            valid_mask = np.where(m > 127, 0, 255).astype(np.uint8)
+            dst = np.empty_like(im)
+            cv2.xphoto.inpaint(im, valid_mask, dst, cv2.xphoto.INPAINT_FSR_FAST)
+            return dst
+        return cv2.inpaint(im, m, 5, cv2.INPAINT_TELEA)
+
+    return _run_scaled_inpaint(roi_bgr, mask_255, _fn, max_dim=240.0, max_mask_area=3600.0)
 
 
 def _shiftmap_roi(roi_bgr: np.ndarray, mask_255: np.ndarray) -> np.ndarray:
     """Shift-Map Patch Inpainting trong không gian màu Lab - sao chép vân tóc/vải/cảnh thật xung quanh"""
-    if HAS_XPHOTO:
-        valid_mask = np.where(mask_255 > 127, 0, 255).astype(np.uint8)
-        lab = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2Lab)
-        dst_lab = np.empty_like(lab)
-        cv2.xphoto.inpaint(lab, valid_mask, dst_lab, cv2.xphoto.INPAINT_SHIFTMAP)
-        return cv2.cvtColor(dst_lab, cv2.COLOR_Lab2BGR)
-    return cv2.inpaint(roi_bgr, mask_255, 7, cv2.INPAINT_NS)
+    def _fn(im, m):
+        if HAS_XPHOTO:
+            valid_mask = np.where(m > 127, 0, 255).astype(np.uint8)
+            lab = cv2.cvtColor(im, cv2.COLOR_BGR2Lab)
+            dst_lab = np.empty_like(lab)
+            cv2.xphoto.inpaint(lab, valid_mask, dst_lab, cv2.xphoto.INPAINT_SHIFTMAP)
+            return cv2.cvtColor(dst_lab, cv2.COLOR_Lab2BGR)
+        return cv2.inpaint(im, m, 7, cv2.INPAINT_NS)
+
+    return _run_scaled_inpaint(roi_bgr, mask_255, _fn, max_dim=210.0, max_mask_area=2800.0)
 
 
-def _hybrid_structure_texture_inpaint(roi_bgr: np.ndarray, mask_255: np.ndarray) -> np.ndarray:
+def _hybrid_structure_texture_inpaint(
+    roi_bgr: np.ndarray,
+    mask_255: np.ndarray,
+    fsr_cached: Optional[np.ndarray] = None,
+) -> np.ndarray:
     """
     Kết hợp cấu trúc mượt & biên sắc của FSR_FAST với chi tiết vân ảnh thực từ Shift-Map:
     - Chỗ nền mịn (da, tường, bầu trời): giữ FSR_FAST thuần để không lệch mảng màu.
     - Chỗ nhiều vân chi tiết (tóc, thảm, lá, vải): bơm high/mid-frequency texture từ Shift-Map để không bị nhòe.
     """
     m = (mask_255 > 127).astype(np.uint8) * 255
-    fsr = _fsr_fast_roi(roi_bgr, m).astype(np.float32)
+    fsr = (fsr_cached if fsr_cached is not None else _fsr_fast_roi(roi_bgr, m)).astype(np.float32)
     area = cv2.countNonZero(m)
     if area < 45 or not HAS_XPHOTO:
         return np.clip(fsr, 0, 255).astype(np.uint8)
-
-    sm = _shiftmap_roi(roi_bgr, m).astype(np.float32)
-    sm_low = cv2.GaussianBlur(sm, (15, 15), 0)
-    sm_high = sm - sm_low
 
     # Đánh giá mật độ vân chi tiết xung quanh vùng chọn (khác biệt vùng trơn vs vùng có tóc/vải)
     ring = cv2.dilate(m, np.ones((21, 21), np.uint8)) - cv2.dilate(m, np.ones((3, 3), np.uint8))
@@ -131,20 +160,27 @@ def _hybrid_structure_texture_inpaint(roi_bgr: np.ndarray, mask_255: np.ndarray)
         ring_lap = np.abs(cv2.Laplacian(roi_gray, cv2.CV_32F))
         ring_grad = float(np.percentile(ring_lap[ring_bool], 75))
 
+    # Nếu lỗ nhỏ và nền xung quanh trơn mịn, bỏ qua ShiftMap để tiết kiệm >50% CPU
+    if area < 3600 and ring_grad <= 7.5:
+        feather = cv2.GaussianBlur((m > 127).astype(np.float32), (5, 5), 0)[..., None]
+        out = feather * np.clip(fsr, 0, 255) + (1.0 - feather) * roi_bgr.astype(np.float32)
+        return np.clip(out, 0, 255).astype(np.uint8)
+
+    sm = _shiftmap_roi(roi_bgr, m).astype(np.float32)
+    sm_low = cv2.GaussianBlur(sm, (15, 15), 0)
+    sm_high = sm - sm_low
+
     sm_gray = cv2.cvtColor(np.clip(sm, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
     grad_energy = cv2.GaussianBlur(np.abs(cv2.Laplacian(sm_gray, cv2.CV_32F)), (11, 11), 0)
     tex_w = np.clip((grad_energy - 2.5) / 8.5, 0.0, 1.0)[..., None]
 
-    # Nếu lỗ che lớn (>= 4200px) hoặc nền có nhiều kết cấu phức tạp -> kết hợp ShiftMap + FSR
     if area >= 4200:
         fsr_low = cv2.GaussianBlur(fsr, (21, 21), 0)
         sm_mid = cv2.GaussianBlur(sm, (5, 5), 0) - sm_low
         struct_blend = (0.35 * fsr_low + 0.65 * sm_low) * tex_w + fsr_low * (1.0 - tex_w)
         fused = struct_blend + tex_w * sm_mid + np.clip(sm_high * (0.25 + 0.70 * tex_w), -55, 55)
-    elif ring_grad > 8.0:
-        fused = fsr + np.clip(sm_high * (0.18 + 0.45 * tex_w), -28, 28)
     else:
-        fused = fsr + np.clip(sm_high * (0.08 + 0.25 * tex_w), -16, 16)
+        fused = fsr + np.clip(sm_high * (0.18 + 0.45 * tex_w), -28, 28)
 
     feather = cv2.GaussianBlur((m > 127).astype(np.float32), (5, 5), 0)[..., None]
     out = feather * np.clip(fused, 0, 255) + (1.0 - feather) * roi_bgr.astype(np.float32)
@@ -153,10 +189,7 @@ def _hybrid_structure_texture_inpaint(roi_bgr: np.ndarray, mask_255: np.ndarray)
 
 def _erase_single_roi(roi_bgr: np.ndarray, rmask_255: np.ndarray, mode: str = "auto") -> Tuple[np.ndarray, str]:
     """
-    Xử lý một vùng ROI logo đơn lẻ theo 3 chế độ:
-    - 'solid': tái tạo vân cấu trúc hoàn toàn (logo đậm, sticker, pill che kín)
-    - 'faint': giải ngược độ mờ alpha (giữ nguyên gần 100% chi tiết thật bị logo mờ che)
-    - 'auto': tự phân tích độ sống sót của vân nền + độ lệch màu để chọn hoặc hòa trộn thông minh
+    Xử lý một vùng ROI logo đơn lẻ theo 3 chế độ (chỉ chạy FSR_FAST 1 lần và bỏ qua ShiftMap nếu logo mờ):
     """
     rmask = (rmask_255 > 127).astype(np.uint8) * 255
     core = rmask > 127
@@ -164,18 +197,16 @@ def _erase_single_roi(roi_bgr: np.ndarray, rmask_255: np.ndarray, mode: str = "a
         return roi_bgr.copy(), "none"
 
     soft_zone = core.astype(np.float32)[..., None]
-    inpainted = _hybrid_structure_texture_inpaint(roi_bgr, rmask)
+    fsr_base = _fsr_fast_roi(roi_bgr, rmask)
 
     if mode == "solid":
-        return inpainted, "solid_hybrid"
+        return _hybrid_structure_texture_inpaint(roi_bgr, rmask, fsr_cached=fsr_base), "solid_hybrid"
 
-    # Tạo tham chiếu nền sạch bằng FSR_FAST để tính sai khác màu của logo
-    bg_ref = _fsr_fast_roi(roi_bgr, rmask).astype(np.float32)
+    bg_ref = fsr_base.astype(np.float32)
     cur = roi_bgr.astype(np.float32)
     diff = cur - bg_ref
     mag = np.linalg.norm(diff, axis=2)
 
-    # Phân tích cấu trúc bên trong vùng bị che so với vành xung quanh
     gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
     lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F))
     eroded = cv2.erode(rmask, np.ones((3, 3), np.uint8), iterations=1)
@@ -191,7 +222,6 @@ def _erase_single_roi(roi_bgr: np.ndarray, rmask_255: np.ndarray, mode: str = "a
     color_spread = float(np.std(diff[core]))
     mean_luma_diff = float(np.median(np.mean(diff[core], axis=1)))
 
-    # Nếu vùng che có nội dung phẳng kín, chênh lệch màu lớn, badge đa sắc, hoặc pixel bão hòa trắng/đen thuần trong lõi -> solid_hybrid
     sat_zone = interior_mask if np.any(interior_mask) else core
     has_pure_white = float(np.percentile(np.min(cur[sat_zone], axis=1), 65)) > 236.0 and float(np.median(np.mean(cur[sat_zone] - bg_ref[sat_zone], axis=1))) > 14.0
     has_pure_black = float(np.percentile(np.max(cur[sat_zone], axis=1), 35)) < 26.0 and float(np.median(np.mean(bg_ref[sat_zone] - cur[sat_zone], axis=1))) > 14.0
@@ -203,11 +233,9 @@ def _erase_single_roi(roi_bgr: np.ndarray, rmask_255: np.ndarray, mode: str = "a
         or (np.any(interior_mask) and float(np.median(lap[ring_mask])) > 4.0 and texture_survival < 0.28)
     )
     if is_opaque_region:
-        feather = cv2.GaussianBlur(core.astype(np.float32), (5, 5), 0)[..., None]
-        out = feather * inpainted.astype(np.float32) + (1.0 - feather) * cur
-        return np.clip(out, 0, 255).astype(np.uint8), "auto_solid_hybrid"
+        inpainted = _hybrid_structure_texture_inpaint(roi_bgr, rmask, fsr_cached=fsr_base)
+        return inpainted, "auto_solid_hybrid"
 
-    # Nhánh Logo Mờ (Reverse Alpha De-blending)
     top_k = core & (mag >= np.percentile(mag[core], 75))
     if mean_luma_diff >= 0:
         w_est = np.array([255.0, 255.0, 255.0], dtype=np.float32)
@@ -229,11 +257,9 @@ def _erase_single_roi(roi_bgr: np.ndarray, rmask_255: np.ndarray, mode: str = "a
     alpha_smooth = cv2.bilateralFilter(alpha_u8, 5, 25, 25).astype(np.float32) / 255.0
     alpha_eff = np.where(alpha > 0.04, 0.65 * alpha_smooth + 0.35 * alpha, 0.0)
 
-    # Khử ngược alpha ở vùng mờ (an toàn đến alpha=0.80)
     alpha_safe = np.clip(alpha_eff, 0.0, 0.80)[..., None]
     deblended = np.clip((cur - alpha_safe * w_est.reshape(1, 1, 3)) / np.maximum(1.0 - alpha_safe, 0.20), 0, 255)
 
-    # Chuyển tiếp mượt sang inpaint tại điểm có alpha quá đặc (>= 0.72) để tránh nhiễu
     if mode == "faint":
         solid_w = np.clip((alpha_eff - 0.78) / 0.16, 0.0, 1.0)[..., None]
         used_label = "faint_deblend"
@@ -241,7 +267,11 @@ def _erase_single_roi(roi_bgr: np.ndarray, rmask_255: np.ndarray, mode: str = "a
         solid_w = np.clip((alpha_eff - 0.60) / 0.20, 0.0, 1.0)[..., None]
         used_label = "auto_deblend_hybrid"
 
-    roi_final = solid_w * inpainted.astype(np.float32) + (1.0 - solid_w) * deblended
+    if float(np.max(solid_w)) > 0.05:
+        inpainted_f = _hybrid_structure_texture_inpaint(roi_bgr, rmask, fsr_cached=fsr_base).astype(np.float32)
+        roi_final = solid_w * inpainted_f + (1.0 - solid_w) * deblended
+    else:
+        roi_final = deblended
     roi_final = soft_zone * roi_final + (1.0 - soft_zone) * cur
     return np.clip(roi_final, 0, 255).astype(np.uint8), used_label
 
@@ -578,7 +608,7 @@ def remove_watermark(
     mask_255: np.ndarray,
     mode: str = "auto",
     refine_mask: bool = False,
-    padding_px: int = 44,
+    padding_px: int = 28,
 ) -> Dict[str, Any]:
     """
     API chính xóa logo/watermark AI trên ảnh:
