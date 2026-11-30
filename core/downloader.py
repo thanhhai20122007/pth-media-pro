@@ -27,11 +27,15 @@ from core.config import (
     BROWSER_DATA_DIR,
     COOKIE_FILE,
 )
+from core.database import detect_platform
 from core.bypass_engines import (
     download_youtube_cookie_free_waterfall,
     extract_youtube_playlist_cookie_free,
     download_facebook_cookie_free_waterfall,
     try_cnv_fetch_universal,
+    extract_facebook_media_urls_from_html,
+    verify_media_file,
+    CHROME_UA,
 )
 
 
@@ -44,8 +48,8 @@ def sanitize_filename(filename: str, max_length: int = 100) -> str:
     return clean[:max_length] if clean else "video"
 
 
-def has_real_cookies(cookie_path: str = COOKIE_FILE) -> bool:
-    """Kiểm tra file cookies có dòng cookie thực sự (bỏ qua dòng chú thích #)"""
+def has_real_cookies(cookie_path: str = COOKIE_FILE, domain_filter: Optional[str] = None) -> bool:
+    """Kiểm tra file cookies có dòng cookie thực sự (bỏ qua dòng chú thích #, hỗ trợ lọc theo domain)"""
     if not cookie_path or not os.path.exists(cookie_path) or os.path.getsize(cookie_path) < 15:
         return False
     try:
@@ -53,7 +57,12 @@ def has_real_cookies(cookie_path: str = COOKIE_FILE) -> bool:
             for line in f:
                 s = line.strip()
                 if s and not s.startswith("#") and "\t" in s:
-                    return True
+                    if domain_filter:
+                        domain = s.split("\t", 1)[0].lower()
+                        if domain_filter.lower() in domain:
+                            return True
+                    else:
+                        return True
     except Exception:
         pass
     return False
@@ -81,7 +90,7 @@ def resolve_redirect_url(url: str) -> str:
             except Exception:
                 resp = requests.get(u, headers=headers, allow_redirects=True, timeout=8)
             final_url = resp.url
-            if final_url and "login" not in final_url and "checkpoint" not in final_url and any(k in final_url for k in ("reel", "watch", "videos", "posts")):
+            if final_url and "login" not in final_url and "checkpoint" not in final_url and any(k in final_url for k in ("reel", "watch", "videos", "posts", "stories")):
                 return final_url
 
             html = resp.text
@@ -114,34 +123,7 @@ def resolve_redirect_url(url: str) -> str:
     return u
 
 
-def detect_platform(url: str) -> str:
-    """Nhận diện nền tảng chính xác từ URL"""
-    u = url.lower()
-    if any(k in u for k in ("tiktok.com", "vt.tiktok.com", "vm.tiktok.com")):
-        return "tiktok"
-    if any(k in u for k in ("douyin.com", "iesdouyin.com")):
-        return "douyin"
-    if any(k in u for k in ("youtube.com", "youtu.be")):
-        return "youtube"
-    if any(k in u for k in ("facebook.com", "fb.watch", "fb.com")):
-        return "facebook"
-    if "instagram.com" in u:
-        return "instagram"
-    if any(k in u for k in ("threads.net", "threads.com")):
-        return "threads"
-    if any(k in u for k in ("twitter.com", "x.com")):
-        return "twitter"
-    if any(k in u for k in ("kuaishou.com", "kwai.com")):
-        return "kuaishou"
-    if any(k in u for k in ("pinterest.com", "pin.it")):
-        return "pinterest"
-    if any(k in u for k in ("xiaohongshu.com", "xhslink.com")):
-        return "xiaohongshu"
-    if "bilibili.com" in u:
-        return "bilibili"
-    if "capcut.com" in u:
-        return "capcut"
-    return "general"
+# detect_platform được tái xuất từ core.database để đồng bộ giữa DB & Downloader
 
 
 # Session dùng chung với Connection Pooling để tái sử dụng TCP handshake và tăng tối đa tốc độ tải
@@ -653,122 +635,100 @@ def download_facebook_story_engine(
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, Any]:
     """
-    ENGINE CHUYÊN BIỆT CHO FACEBOOK STORIES:
-    Bóc tách và tải story Facebook cá nhân và Fanpage.
-    Bảo mật Meta yêu cầu đăng nhập tài khoản (cookies) để trích xuất tin 24h.
+    ENGINE CHUYÊN BIỆT CHO FACEBOOK STORIES (CÓ COOKIE NGƯỜI DÙNG):
+    Bóc tách Story Video HD/SD, DASH & Photo Story bằng Chrome TLS (curl_cffi), kiểm tra tệp hợp lệ bằng ffprobe.
     """
     print(f"[FacebookStoryEngine] Khởi động giải mã Story: {url}")
     if progress_callback:
         progress_callback(10.0, "Đang phân tích Story Facebook...")
 
-    has_cookies = has_real_cookies(COOKIE_FILE)
-    if not has_cookies:
-        raise Exception("Story Facebook luôn yêu cầu quyền xem. Vui lòng vào Cài đặt (⚙️) ở góc trên và dán Cookie Facebook (c_user, xs...) để tải Story mượt mà!")
+    if not has_real_cookies(COOKIE_FILE, domain_filter="facebook.com"):
+        raise Exception("Story Facebook (tin 24h) riêng tư yêu cầu Cookie Facebook. Vui lòng mở Cài đặt (⚙️) -> Cookie để dán Cookie Facebook!")
 
     user_id, media_id = parse_fb_story_id(url)
 
-    # 1. Thử cào trực tiếp qua Session có gắn Cookies
+    # 1. Thử cào trực tiếp qua Chrome TLS Session (curl_cffi) có gắn Cookies Facebook
     try:
         import http.cookiejar
         jar = http.cookiejar.MozillaCookieJar(COOKIE_FILE)
         jar.load(ignore_discard=True, ignore_expires=True)
-        session = requests.Session()
-        session.cookies = jar
+        session = creq.Session(impersonate="chrome124")
+        for c in jar:
+            if "facebook.com" in (c.domain or "").lower() or "fb.com" in (c.domain or "").lower():
+                session.cookies.set(c.name, c.value, domain=c.domain, path=c.path or "/")
+
         headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
+            "User-Agent": CHROME_UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
             "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Sec-Ch-Ua": '"Google Chrome";v="129", "Not=A?Brand";v="8", "Chromium";v="129"',
-            "Sec-Ch-Ua-Mobile": "?0",
-            "Sec-Ch-Ua-Platform": '"Windows"',
             "Sec-Fetch-Dest": "document",
             "Sec-Fetch-Mode": "navigate",
             "Sec-Fetch-Site": "none",
             "Sec-Fetch-User": "?1",
-            "Upgrade-Insecure-Requests": "1"
+            "Upgrade-Insecure-Requests": "1",
         }
         if progress_callback:
-            progress_callback(25.0, "Đang kết nối Facebook Story với Cookie...")
+            progress_callback(25.0, "Đang kết nối Facebook Story...")
 
-        resp = session.get(url, headers=headers, allow_redirects=True, timeout=20)
-        final_url = resp.url
-        if "login" in final_url.lower():
-            raise Exception("Cookie Facebook hiện tại không hợp lệ hoặc đã hết hạn đăng nhập. Vui lòng cập nhật Cookie mới trong Cài đặt (⚙️)!")
-        if "checkpoint" in final_url.lower():
-            raise Exception("Tài khoản Facebook của bạn đang bị Facebook yêu cầu xác minh bảo mật (Checkpoint). Bạn hãy mở ứng dụng Facebook trên điện thoại xác nhận 'Đây là tôi', hoặc mở file run_web.bat trên máy tính để web tự tải bằng mạng nhà không bị Checkpoint!")
+        mobile_url = re.sub(r"https?://(?:www\.|web\.)?facebook\.com", "https://m.facebook.com", url)
+        html = ""
+        parsed = {"videos": [], "audios": [], "images": []}
 
-        html = resp.text
+        for page_url in (url, mobile_url):
+            resp = session.get(page_url, headers=headers, allow_redirects=True, timeout=20)
+            final_url = (resp.url or "").lower()
+            if "login" in final_url:
+                raise Exception("Cookie Facebook hiện tại không hợp lệ hoặc đã hết hạn đăng nhập. Vui lòng cập nhật Cookie mới trong Cài đặt (⚙️)!")
+            if "checkpoint" in final_url:
+                raise Exception("Tài khoản Facebook đang bị Checkpoint. Hãy mở Facebook trên điện thoại xác nhận 'Đây là tôi', hoặc chạy run_web.bat trên máy tính!")
 
-        def clean_meta_cdn_url(raw_u: str) -> str:
-            u = raw_u.replace(r'\/', '/').replace(r'\u0026', '&').replace('&amp;', '&')
-            u = re.split(r'\\u003[cC]|<|"|\'|&quot;|&lt;', u)[0]
-            return u.strip()
+            cand_parsed = extract_facebook_media_urls_from_html(resp.text, prefer_720=(quality == "720p"))
+            if cand_parsed["videos"] or cand_parsed["images"]:
+                html = resp.text
+                parsed = cand_parsed
+                break
+            html = html or resp.text
 
-        # Quét tìm luồng video stream MP4 từ Meta CDN trong nội dung HTML/JSON
-        candidate_videos = []
-        candidate_audios = []
+        candidate_videos = parsed["videos"]
+        candidate_audios = parsed["audios"]
+        candidate_images = parsed["images"]
 
-        hd_matches = re.findall(r'playable_url_quality_hd["\:\s]+(https?://[^"\s\\]+)', html)
-        if not hd_matches:
-            hd_matches = re.findall(r'browser_native_hd_url["\:\s]+(https?://[^"\s\\]+)', html)
-        sd_matches = re.findall(r'playable_url["\:\s]+(https?://[^"\s\\]+)', html)
-        if not sd_matches:
-            sd_matches = re.findall(r'browser_native_sd_url["\:\s]+(https?://[^"\s\\]+)', html)
-
-        for m in (hd_matches + sd_matches):
-            candidate_videos.append(clean_meta_cdn_url(m))
-
-        fbcdn_videos = re.findall(r'https?:[\\/]+[a-zA-Z0-9.-]+\.fbcdn\.net[\\/][^"\'\s<>]+\.mp4[^"\'\s<>]*', html)
-        for fv in fbcdn_videos:
-            c = clean_meta_cdn_url(fv)
-            if "audio" in c:
-                if c not in candidate_audios:
-                    candidate_audios.append(c)
-            else:
-                if c not in candidate_videos:
-                    candidate_videos.append(c)
-
-        # Ưu tiên các luồng chất lượng cao h264/1080p/720p
-        candidate_videos.sort(key=lambda x: (
-            0 if "1080p" in x or "dash_h264" in x else (
-                1 if "720p" in x else 2
-            )
-        ))
-
-        title_match = re.search(r'<title>(.*?)</title>', html)
+        title_match = re.search(r"<title>(.*?)</title>", html, re.DOTALL)
         raw_title = title_match.group(1).replace(" | Facebook", "").strip() if title_match else f"Story_{user_id or task_id}"
+        raw_title = re.sub(r"\s+", " ", raw_title).strip() or f"Story_{user_id or task_id}"
         clean_title = sanitize_filename(raw_title)
 
-        out_dir = VIDEOS_DIR if format_type == "video" else AUDIOS_DIR
-        out_file = os.path.join(out_dir, f"video_{task_id}_{clean_title[:30]}.mp4")
+        out_dir = AUDIOS_DIR if format_type == "audio" else VIDEOS_DIR
+        out_file = os.path.join(VIDEOS_DIR, f"video_{task_id}_{clean_title[:30]}.mp4")
+        temp_v = os.path.join(VIDEOS_DIR, f"temp_v_{task_id}.mp4")
+        temp_a = os.path.join(VIDEOS_DIR, f"temp_a_{task_id}.m4a")
+        temp_img = os.path.join(VIDEOS_DIR, f"temp_img_{task_id}.jpg")
 
-        # Thử tải luồng video hợp lệ
         success_video = False
-        temp_v = os.path.join(out_dir, f"temp_v_{task_id}.mp4")
-        temp_a = os.path.join(out_dir, f"temp_a_{task_id}.mp4")
-
-        for target_stream in candidate_videos:
+        for target_stream in candidate_videos[:6]:
             try:
-                v_resp = session.get(target_stream, stream=True, timeout=30)
-                cl = int(v_resp.headers.get('content-length', 0))
-                # Phải là mã 200 và lớn hơn 100 KB
-                if v_resp.status_code == 200 and (cl > 100000 or cl == 0):
-                    downloaded = 0
-                    with open(temp_v, "wb") as vf:
-                        for chunk in v_resp.iter_content(chunk_size=1024 * 256):
-                            if chunk:
-                                vf.write(chunk)
-                                downloaded += len(chunk)
-                                if cl > 0 and progress_callback:
-                                    pct = 40.0 + (downloaded / cl * 45.0)
-                                    progress_callback(min(pct, 85.0), f"{downloaded / (1024*1024):.1f} MB")
-                    
-                    if os.path.exists(temp_v) and os.path.getsize(temp_v) > 50000:
-                        success_video = True
-                        break
-                    else:
-                        if os.path.exists(temp_v):
-                            os.remove(temp_v)
+                v_resp = session.get(target_stream, stream=True, timeout=(15, 300))
+                if v_resp.status_code not in (200, 206):
+                    continue
+                ct = (v_resp.headers.get("content-type") or "").lower()
+                if "text/html" in ct:
+                    continue
+                cl = int(v_resp.headers.get("content-length", 0) or 0)
+                downloaded = 0
+                with open(temp_v, "wb") as vf:
+                    for chunk in v_resp.iter_content(chunk_size=256 * 1024):
+                        if chunk:
+                            vf.write(chunk)
+                            downloaded += len(chunk)
+                            if cl > 0 and progress_callback:
+                                pct = 40.0 + (downloaded / cl * 45.0)
+                                progress_callback(min(pct, 85.0), f"{downloaded / (1024*1024):.1f} MB")
+
+                if verify_media_file(temp_v, require_video=True, min_bytes=12000):
+                    success_video = True
+                    break
+                if os.path.exists(temp_v):
+                    os.remove(temp_v)
             except Exception:
                 if os.path.exists(temp_v):
                     try:
@@ -776,45 +736,74 @@ def download_facebook_story_engine(
                     except Exception:
                         pass
 
+        # Nếu là Story ảnh (Photo Story) -> dựng MP4 sạch từ ảnh + nhạc nền nếu có
+        if not success_video and candidate_images and format_type != "audio":
+            for img_url in candidate_images[:3]:
+                try:
+                    ir = session.get(img_url, timeout=15)
+                    if ir.status_code == 200 and len(ir.content) > 5000 and "image" in (ir.headers.get("content-type") or "").lower():
+                        with open(temp_img, "wb") as imf:
+                            imf.write(ir.content)
+                        has_bg_a = False
+                        if candidate_audios:
+                            try:
+                                ar = session.get(candidate_audios[0], timeout=20)
+                                if ar.status_code == 200 and len(ar.content) > 5000:
+                                    with open(temp_a, "wb") as af:
+                                        af.write(ar.content)
+                                    has_bg_a = verify_media_file(temp_a, require_video=False, min_bytes=5000)
+                            except Exception:
+                                pass
+                        cmd_img = [FFMPEG_EXE, "-y", "-loop", "1", "-i", temp_img]
+                        if has_bg_a:
+                            cmd_img += ["-i", temp_a, "-c:a", "aac", "-shortest"]
+                        cmd_img += [
+                            "-t", "6", "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", temp_v
+                        ]
+                        subprocess.run(cmd_img, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=45)
+                        if verify_media_file(temp_v, require_video=True, min_bytes=12000):
+                            success_video = True
+                            break
+                except Exception:
+                    pass
+
         if success_video:
             if progress_callback:
                 progress_callback(90.0, "Kiểm tra âm thanh Story...")
 
-            # Kiểm tra xem video đã có âm thanh chưa
             has_audio = False
             try:
                 chk_cmd = [FFPROBE_EXE, "-v", "error", "-select_streams", "a", "-show_entries", "stream=codec_type", "-of", "csv=p=0", temp_v]
-                a_chk = subprocess.check_output(chk_cmd).decode().strip()
+                a_chk = subprocess.check_output(chk_cmd, stderr=subprocess.DEVNULL, timeout=10).decode().strip()
                 if "audio" in a_chk:
                     has_audio = True
             except Exception:
                 pass
 
-            # Nếu chưa có âm thanh và có candidate audio, tải và ghép
             if not has_audio and candidate_audios:
-                for a_stream in candidate_audios:
+                for a_stream in candidate_audios[:3]:
                     try:
                         a_resp = session.get(a_stream, stream=True, timeout=20)
-                        if a_resp.status_code == 200:
+                        if a_resp.status_code in (200, 206):
                             with open(temp_a, "wb") as af:
-                                for chunk in a_resp.iter_content(chunk_size=1024 * 128):
+                                for chunk in a_resp.iter_content(chunk_size=128 * 1024):
                                     if chunk:
                                         af.write(chunk)
-                            if os.path.exists(temp_a) and os.path.getsize(temp_a) > 5000:
-                                cmd_merge = [FFMPEG_EXE, "-y", "-i", temp_v, "-i", temp_a, "-c:v", "copy", "-c:a", "aac", out_file]
-                                subprocess.run(cmd_merge, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                                break
+                            if verify_media_file(temp_a, require_video=False, min_bytes=5000):
+                                cmd_merge = [FFMPEG_EXE, "-y", "-i", temp_v, "-i", temp_a, "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart", out_file]
+                                subprocess.run(cmd_merge, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+                                if verify_media_file(out_file, require_video=True, min_bytes=12000):
+                                    break
                     except Exception:
                         pass
 
-            if not os.path.exists(out_file) or os.path.getsize(out_file) < 50000:
-                # Video đã có sẵn âm thanh hoặc không cần ghép thêm
+            if not verify_media_file(out_file, require_video=True, min_bytes=12000):
                 if os.path.exists(out_file):
                     os.remove(out_file)
                 os.rename(temp_v, out_file)
 
-            # Dọn dẹp tệp tạm
-            for t_f in (temp_v, temp_a):
+            for t_f in (temp_v, temp_a, temp_img):
                 if os.path.exists(t_f):
                     try:
                         os.remove(t_f)
@@ -824,12 +813,14 @@ def download_facebook_story_engine(
             if format_type == "audio":
                 audio_file = os.path.join(AUDIOS_DIR, f"audio_{task_id}_{clean_title[:30]}.mp3")
                 cmd = [FFMPEG_EXE, "-y", "-i", out_file, "-vn", "-ab", "320k", audio_file]
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
                 if os.path.exists(out_file):
                     try:
                         os.remove(out_file)
                     except Exception:
                         pass
+                if not verify_media_file(audio_file, require_video=False, min_bytes=5000):
+                    raise Exception("Story không có luồng âm thanh hợp lệ để tách MP3")
                 out_file = audio_file
 
             if progress_callback:
@@ -846,8 +837,10 @@ def download_facebook_story_engine(
             }
     except Exception as scrape_err:
         print(f"[FacebookStoryEngine] Cào trực tiếp báo: {scrape_err}. Chuyển sang yt-dlp cookie engine...")
+        if "checkpoint" in str(scrape_err).lower() or "hết hạn" in str(scrape_err).lower():
+            raise scrape_err
 
-    # 2. TẦNG 2: Sử dụng yt-dlp với cookie file
+    # 2. TẦNG 2: Sử dụng yt-dlp CÓ GẮN COOKIE FILE (use_cookies=True)
     candidates = []
     if media_id:
         candidates.append(f"https://www.facebook.com/watch/?v={media_id}")
@@ -866,7 +859,8 @@ def download_facebook_story_engine(
                 platform="facebook",
                 format_type=format_type,
                 quality=quality,
-                progress_callback=progress_callback
+                progress_callback=progress_callback,
+                use_cookies=True,
             )
         except Exception as ey:
             last_ytdl_err = ey
@@ -874,7 +868,7 @@ def download_facebook_story_engine(
     if last_ytdl_err and "checkpoint" in str(last_ytdl_err).lower():
         raise Exception("Tài khoản Facebook của bạn đang bị Facebook yêu cầu xác minh bảo mật (Checkpoint). Bạn hãy mở ứng dụng Facebook trên điện thoại xác nhận 'Đây là tôi', hoặc mở file run_web.bat trên máy tính để web tự tải bằng mạng nhà không bị Checkpoint!")
 
-    raise Exception("Không thể tải Story Facebook này. Cookie hiện tại có thể đã hết hạn hoặc Story được chia sẻ trong danh sách hạn chế/Bạn bè riêng tư.")
+    raise Exception("Không thể tải Story Facebook này. Tin 24h có thể đã hết hạn, bị chủ sở hữu xóa hoặc Cookie Facebook hiện tại đã hết hạn.")
 
 
 def download_via_desktop_node(
@@ -981,7 +975,8 @@ def _try_optional_private_fallback(
     progress_callback: Optional[Callable[[float, str], None]],
 ) -> Optional[Dict[str, Any]]:
     """Chỉ dùng cookie / Playwright làm phao cuối nếu người dùng chủ động cài đặt cookie cho link riêng tư"""
-    has_cookies = has_real_cookies(COOKIE_FILE)
+    domain_hint = "facebook.com" if platform == "facebook" else ("youtube.com" if platform == "youtube" else None)
+    has_cookies = has_real_cookies(COOKIE_FILE, domain_filter=domain_hint) or (domain_hint is None and has_real_cookies(COOKIE_FILE))
     if has_cookies:
         if platform == "facebook" and ("/stories/" in cleaned_url.lower() or "story.php" in cleaned_url.lower()):
             try:
@@ -989,8 +984,9 @@ def _try_optional_private_fallback(
                     cleaned_url, task_id=task_id, format_type=format_type,
                     quality=quality, progress_callback=progress_callback,
                 )
-            except Exception:
-                pass
+            except Exception as st_err:
+                if "checkpoint" in str(st_err).lower() or "hết hạn" in str(st_err).lower():
+                    raise st_err
         try:
             return download_with_ytdlp_engine(
                 cleaned_url, task_id=task_id, platform=platform,
@@ -1098,13 +1094,18 @@ def download_video_smart(
     # 3. FACEBOOK ĐA TẦNG KHÔNG CẦN COOKIE (Reels, Watch, Share, Fanpage, Public Story)
     if platform == "facebook":
         is_story = "/stories/" in cleaned_url.lower() or "story.php" in cleaned_url.lower()
-        fb_candidates = [cleaned_url]
-        if is_story:
-            _, media_id = parse_fb_story_id(cleaned_url)
-            if media_id:
-                fb_candidates.append(f"https://www.facebook.com/watch/?v={media_id}")
-                fb_candidates.append(f"https://www.facebook.com/reel/{media_id}/")
+        # Nếu là Story và người dùng đã chủ động lưu Cookie Facebook -> chạy thẳng Engine Story có xác thực
+        if is_story and has_real_cookies(COOKIE_FILE, domain_filter="facebook.com"):
+            try:
+                return download_facebook_story_engine(
+                    cleaned_url, task_id=task_id, format_type=format_type,
+                    quality=quality, progress_callback=progress_callback,
+                )
+            except Exception as st_err:
+                if "checkpoint" in str(st_err).lower() or "hết hạn" in str(st_err).lower():
+                    raise st_err
 
+        fb_candidates = [cleaned_url]
         fb_err_msg = ""
         try:
             return download_facebook_cookie_free_waterfall(
@@ -1125,13 +1126,18 @@ def download_video_smart(
             except Exception:
                 continue
 
-        # Phao cuối cùng nếu bài/story thực sự ở chế độ riêng tư và người dùng đã tự gắn cookie
+        # Phao cuối cùng nếu bài/story thực sự ở chế độ riêng tư và người dùng đã tự gắn cookie / Playwright PC
         priv = _try_optional_private_fallback(cleaned_url, task_id, "facebook", format_type, quality, progress_callback)
         if priv:
             return priv
 
-        if "private" in fb_err_msg.lower() or is_story:
-            raise Exception("Video hoặc Story Facebook này đang ở chế độ Riêng Tư (Bạn bè), không cho phép xem công khai.")
+        if is_story:
+            raise Exception(
+                "Story Facebook (tin 24h) này đang ở chế độ Riêng tư/Bạn bè nên Meta không cho tải ẩn danh. "
+                "Vui lòng dán Cookie Facebook vào Cài đặt (⚙️) hoặc chạy bản máy tính (run_web.bat) nếu cần tải Story riêng tư!"
+            )
+        if "private" in fb_err_msg.lower():
+            raise Exception("Video Facebook này đang ở chế độ Riêng Tư (Bạn bè), không cho phép xem công khai.")
         raise Exception("Không thể tải video Facebook này. Hãy kiểm tra lại link hoặc đảm bảo video đang ở chế độ công khai!")
 
     # 4. THREADS: Ưu tiên Engine chuyên dụng CDN + CnvFetch + yt-dlp

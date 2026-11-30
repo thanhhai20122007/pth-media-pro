@@ -105,7 +105,7 @@ def get_build_id() -> str:
 
 
 SERVER_BUILD_ID = get_build_id()
-APP_VERSION = "V3.3 ULTRA"
+APP_VERSION = "V3.4 ULTRA"
 
 
 @app.middleware("http")
@@ -359,8 +359,9 @@ async def api_debug_test_bypass(
     vid_m = re.search(r'(?:v=|shorts/|youtu\.be/|embed/)([A-Za-z0-9_-]{11})', yt_url)
     vid = vid_m.group(1) if vid_m else "znae4q9rAdU"
 
-    # 1. Clipto YouTube API
+    # 1. Clipto YouTube API + Stream Probe
     try:
+        from core.bypass_engines import _check_stream_reachable
         r = creq.post(
             "https://www.clipto.com/api/youtube",
             json={"url": yt_url},
@@ -369,32 +370,40 @@ async def api_debug_test_bypass(
             timeout=12,
         )
         d = r.json() if r.status_code == 200 else {}
+        medias = d.get("medias") or []
+        hd_v = next((m.get("url") for m in medias if m.get("type") == "video" and not m.get("is_audio") and m.get("url")), None)
+        mux_v = next((m.get("url") for m in medias if m.get("type") == "video" and m.get("is_audio") and m.get("url")), None)
         results["clipto"] = {
             "status": r.status_code,
             "success": d.get("success"),
-            "medias": len(d.get("medias") or []),
+            "medias": len(medias),
             "title": (d.get("title") or "")[:60],
+            "hd_reachable": _check_stream_reachable(hd_v) if hd_v else None,
+            "mux_reachable": _check_stream_reachable(mux_v) if mux_v else None,
         }
     except Exception as e:
         results["clipto"] = {"error": str(e)[:120]}
 
     # 2. Invidious proxy stream check
     try:
-        r = creq.get(f"https://yt.chocolatemoo53.com/api/v1/videos/{vid}", impersonate="chrome124", timeout=12)
+        from core.bypass_engines import _get_invidious_instances
+        inst = _get_invidious_instances()[0]
+        r = creq.get(f"{inst}/api/v1/videos/{vid}", impersonate="chrome124", timeout=8)
         d = r.json() if r.status_code == 200 else {}
         stream_status = None
         if r.status_code == 200:
             fmts = (d.get("formatStreams") or []) + (d.get("adaptiveFormats") or [])
             probe_itag = fmts[0].get("itag") if fmts else "18"
             sr = creq.get(
-                f"https://yt.chocolatemoo53.com/latest_version?id={vid}&itag={probe_itag}&local=true",
+                f"{inst}/latest_version?id={vid}&itag={probe_itag}&local=true",
                 impersonate="chrome124",
                 stream=True,
-                timeout=12,
+                timeout=8,
             )
             stream_status = sr.status_code
             sr.close()
         results["invidious"] = {
+            "inst": inst,
             "status": r.status_code,
             "formats": len(d.get("formatStreams") or []) + len(d.get("adaptiveFormats") or []),
             "stream_status": stream_status,
@@ -402,20 +411,43 @@ async def api_debug_test_bypass(
     except Exception as e:
         results["invidious"] = {"error": str(e)[:120]}
 
-    # 3. CnvMP3 fetch universal (YouTube + Facebook)
-    for label, u in [("cnv_yt", yt_url), ("cnv_fb", fb_url)]:
-        try:
-            cs = creq.Session(impersonate="chrome124")
-            ch = cs.get("https://cnvmp3.com/", timeout=10)
-            r = cs.post(
-                "https://cnvmp3.com/fetch.php",
-                json={"url": u, "downloadMode": "auto", "filenameStyle": "basic", "audioBitrate": "128"},
-                headers={"Origin": "https://cnvmp3.com", "Referer": ch.url or "https://cnvmp3.com/", "Accept": "application/json"},
-                timeout=14,
-            )
-            results[label] = {"status": r.status_code, "body": r.text[:160]}
-        except Exception as e:
-            results[label] = {"error": str(e)[:120]}
+    # 3. CnvMP3 YouTube converter + CnvMP3 fetch Facebook
+    try:
+        cs = creq.Session(impersonate="chrome124")
+        ch = cs.get("https://cnvmp3.com/", timeout=10)
+        ref = ch.url or "https://cnvmp3.com/"
+        r = cs.post(
+            "https://cnvmp3.com/download_video_ucep.php",
+            json={"url": f"https://www.youtube.com/watch?v={vid}", "quality": 720, "title": f"yt_{vid}", "formatValue": 0},
+            headers={"Origin": "https://cnvmp3.com", "Referer": ref},
+            timeout=(12, 45),
+        )
+        results["cnv_yt_720"] = {"status": r.status_code, "body": r.text[:160]}
+    except Exception as e:
+        results["cnv_yt_720"] = {"error": str(e)[:120]}
+
+    try:
+        cs2 = creq.Session(impersonate="chrome124")
+        ch2 = cs2.get("https://cnvmp3.com/", timeout=10)
+        r = cs2.post(
+            "https://cnvmp3.com/fetch.php",
+            json={"url": fb_url, "downloadMode": "auto", "filenameStyle": "basic", "audioBitrate": "128"},
+            headers={"Origin": "https://cnvmp3.com", "Referer": ch2.url or "https://cnvmp3.com/", "Accept": "application/json"},
+            timeout=14,
+        )
+        results["cnv_fb"] = {"status": r.status_code, "body": r.text[:160]}
+    except Exception as e:
+        results["cnv_fb"] = {"error": str(e)[:120]}
+
+    # 3b. Notube direct stream check
+    try:
+        from core.bypass_engines import _check_stream_reachable
+        rn = creq.post("https://s64.notube.net/recover_weight.php", data={"url": f"https://www.youtube.com/watch?v={vid}", "format": "mp4", "lang": "en"}, impersonate="chrome124", timeout=10)
+        dn = rn.json() if rn.status_code == 200 else {}
+        nu = dn.get("url_mp4_youtube")
+        results["notube"] = {"status": rn.status_code, "has_url": bool(nu), "reachable": _check_stream_reachable(nu) if nu else None}
+    except Exception as e:
+        results["notube"] = {"error": str(e)[:120]}
 
     # 4. FDownloader Facebook
     try:
@@ -1347,35 +1379,36 @@ async def api_save_cookies(req: CookieRequest):
         except Exception:
             pass
 
-    # Xử lý nội dung mới
-    if "# Netscape" in raw or "\t" in raw:
-        for line in raw.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
+    # Xử lý nội dung mới (hỗ trợ dán gộp cả Netscape tab-delimited và chuỗi raw 'c_user=...; xs=...')
+    expires = int(time.time()) + 90 * 86400  # 90 ngày
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "\t" in line:
             parts = line.split("\t")
             if len(parts) >= 7:
                 cookies_map[(parts[0], parts[2], parts[5])] = (parts[1], parts[3], parts[4], parts[6])
-    else:
-        # Chuỗi raw cookie: 'c_user=...; xs=...; datr=...' hoặc 'LOGIN_INFO=...'
-        expires = int(time.time()) + 90 * 86400  # 90 ngày
+            continue
+
         domains = [".facebook.com", ".instagram.com"]
-        if any(k in raw for k in ("LOGIN_INFO", "VISITOR_INFO1_LIVE", "SAPISID", "SSID", "APISID", "PREF")):
+        if any(k in line for k in ("LOGIN_INFO", "VISITOR_INFO1_LIVE", "SAPISID", "SSID", "APISID", "PREF", "__Secure-1PSID")):
             domains = [".youtube.com", ".google.com"]
-        elif "sessionid" in raw:
+        elif "sessionid" in line:
             domains = [".tiktok.com"]
-        elif "auth_token" in raw or "ct0" in raw:
+        elif "auth_token" in line or "ct0" in line:
             domains = [".x.com", ".twitter.com"]
 
-        pairs = raw.split(";")
-        for pair in pairs:
+        for pair in line.split(";"):
             pair = pair.strip()
             if not pair or "=" not in pair:
                 continue
             name, val = pair.split("=", 1)
-            name = name.strip()
+            # Xử lý trường hợp người dùng gõ nhãn phía trước như 'fb   c_user=...'
+            name_tokens = name.strip().split()
+            name = name_tokens[-1] if name_tokens else ""
             val = val.strip()
-            if not name:
+            if not name or not re.match(r"^[A-Za-z0-9_.-]+$", name):
                 continue
             for d in domains:
                 cookies_map[(d, "/", name)] = ("TRUE", "TRUE", str(expires), val)

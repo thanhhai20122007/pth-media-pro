@@ -14,6 +14,36 @@ def get_db():
     return conn
 
 
+def detect_platform(url: str) -> str:
+    """Nhận diện nền tảng chính xác từ URL ngay khi thêm tác vụ"""
+    u = (url or "").lower()
+    if any(k in u for k in ("tiktok.com", "vt.tiktok.com", "vm.tiktok.com")):
+        return "tiktok"
+    if any(k in u for k in ("douyin.com", "iesdouyin.com")):
+        return "douyin"
+    if any(k in u for k in ("youtube.com", "youtu.be")):
+        return "youtube"
+    if any(k in u for k in ("facebook.com", "fb.watch", "fb.com")):
+        return "facebook"
+    if "instagram.com" in u:
+        return "instagram"
+    if any(k in u for k in ("threads.net", "threads.com")):
+        return "threads"
+    if any(k in u for k in ("twitter.com", "x.com")):
+        return "twitter"
+    if any(k in u for k in ("kuaishou.com", "kwai.com")):
+        return "kuaishou"
+    if any(k in u for k in ("pinterest.com", "pin.it")):
+        return "pinterest"
+    if any(k in u for k in ("xiaohongshu.com", "xhslink.com")):
+        return "xiaohongshu"
+    if "bilibili.com" in u:
+        return "bilibili"
+    if "capcut.com" in u:
+        return "capcut"
+    return "general"
+
+
 def init_db():
     with get_db() as conn:
         conn.execute("""
@@ -66,10 +96,21 @@ def init_db():
                 (k, json.dumps(v))
             )
 
+        # Đồng bộ nhãn platform cho các tác vụ cũ đang bị gắn nhầm 'general'
+        try:
+            gen_rows = conn.execute("SELECT id, url FROM tasks WHERE platform = 'general' OR platform IS NULL").fetchall()
+            for r in gen_rows:
+                real_p = detect_platform(r["url"])
+                if real_p != "general":
+                    conn.execute("UPDATE tasks SET platform = ? WHERE id = ?", (real_p, r["id"]))
+        except Exception:
+            pass
+
 
 def add_task(url: str, format_type: str = "video", title: str = None, session_id: str = "default", quality: str = "1080p") -> Optional[int]:
     """Thêm một link vào danh sách chờ tải với phiên người dùng độc lập và chất lượng video (tương thích 100% mọi SQLite)"""
     clean_url = url.strip()
+    platform = detect_platform(clean_url)
     with get_db() as conn:
         try:
             # 1. Kiểm tra xem link này đã có trong cơ sở dữ liệu chưa
@@ -79,6 +120,7 @@ def add_task(url: str, format_type: str = "video", title: str = None, session_id
                 conn.execute(
                     """
                     UPDATE tasks SET
+                        platform = ?,
                         status = 'PENDING',
                         progress = 0.0,
                         speed = 'Khởi động',
@@ -90,24 +132,24 @@ def add_task(url: str, format_type: str = "video", title: str = None, session_id
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                     """,
-                    (format_type, session_id or "default", quality or "1080p", task_id)
+                    (platform, format_type, session_id or "default", quality or "1080p", task_id)
                 )
                 return task_id
             else:
                 cur = conn.execute(
                     """
-                    INSERT INTO tasks (url, format_type, title, status, progress, retry_count, session_id, quality)
-                    VALUES (?, ?, ?, 'PENDING', 0.0, 0, ?, ?)
+                    INSERT INTO tasks (url, platform, format_type, title, status, progress, retry_count, session_id, quality)
+                    VALUES (?, ?, ?, ?, 'PENDING', 0.0, 0, ?, ?)
                     """,
-                    (clean_url, format_type, title, session_id or "default", quality or "1080p")
+                    (clean_url, platform, format_type, title, session_id or "default", quality or "1080p")
                 )
                 return cur.lastrowid
         except Exception as e:
             print(f"Lỗi thêm task: {e}")
             try:
                 cur = conn.execute(
-                    "INSERT INTO tasks (url, format_type, session_id, quality) VALUES (?, ?, ?, ?)",
-                    (clean_url, format_type, session_id or "default", quality or "1080p")
+                    "INSERT INTO tasks (url, platform, format_type, session_id, quality) VALUES (?, ?, ?, ?, ?)",
+                    (clean_url, platform, format_type, session_id or "default", quality or "1080p")
                 )
                 return cur.lastrowid
             except Exception as e2:
