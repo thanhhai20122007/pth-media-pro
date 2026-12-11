@@ -5,6 +5,7 @@ import time
 import json
 import html as html_lib
 import subprocess
+import threading
 import urllib.parse
 from typing import Dict, Any, Optional, List, Callable, Tuple
 
@@ -14,6 +15,7 @@ from curl_cffi import requests as creq
 from core.config import (
     VIDEOS_DIR,
     AUDIOS_DIR,
+    PHOTOS_DIR,
     FFMPEG_EXE,
     FFPROBE_EXE,
 )
@@ -1226,3 +1228,334 @@ def download_telegram_public_post(
         headers={"Referer": "https://t.me/"},
         progress_callback=progress_callback,
     )
+
+
+# ==================== TIKTOK SMART (VIDEO SẠCH + VIDEO ẢNH SLIDESHOW + NHẠC ĐẦY ĐỦ) ====================
+
+_TIKWM_LOCK = threading.Lock()
+_TIKWM_LAST_CALL = 0.0
+
+
+def _tikwm_query(url: str) -> Dict[str, Any]:
+    """Gọi TikWM API an toàn đa luồng (giữ nhịp 1.2s/lần để không dính giới hạn 1 req/s khi tải hàng loạt)"""
+    global _TIKWM_LAST_CALL
+    last_err = "Không thể kết nối TikWM"
+    for attempt in range(3):
+        with _TIKWM_LOCK:
+            wait = 1.2 - (time.time() - _TIKWM_LAST_CALL)
+            if wait > 0:
+                time.sleep(wait)
+            try:
+                resp = creq.post(
+                    "https://www.tikwm.com/api/",
+                    data={"url": url, "hd": 1},
+                    headers={"Referer": "https://www.tikwm.com/", "Origin": "https://www.tikwm.com"},
+                    impersonate="chrome124",
+                    timeout=18,
+                )
+                _TIKWM_LAST_CALL = time.time()
+            except Exception as e:
+                _TIKWM_LAST_CALL = time.time()
+                last_err = str(e)
+                continue
+
+        if resp.status_code != 200:
+            last_err = f"HTTP {resp.status_code}"
+            continue
+
+        js = resp.json()
+        if js.get("code") == 0 and isinstance(js.get("data"), dict):
+            return js["data"]
+        msg = str(js.get("msg") or "")
+        last_err = msg or "TikWM không trả về dữ liệu"
+        if "limit" in msg.lower() or "1 request" in msg.lower():
+            time.sleep(1.6)
+            continue
+        break
+    raise Exception(last_err)
+
+
+def _tiktok_html_backup_query(url: str) -> Dict[str, Any]:
+    """Dự phòng bóc tách JSON trực tiếp từ trang TikTok nếu TikWM gián đoạn"""
+    r = creq.get(url, impersonate="chrome124", allow_redirects=True, timeout=12)
+    if r.status_code != 200:
+        raise Exception(f"TikTok HTML HTTP {r.status_code}")
+    m = re.search(r'<script id="__UNIVERSAL_DATA_FOR_REHYDRATION__"[^>]*>(.*?)</script>', r.text, re.S)
+    if not m:
+        raise Exception("Không tìm thấy dữ liệu nhúng TikTok")
+    obj = json.loads(m.group(1))
+    detail = obj.get("__DEFAULT_SCOPE__", {}).get("webapp.video-detail", {})
+    item = (detail.get("itemInfo") or {}).get("itemStruct") or {}
+    if not item:
+        raise Exception("Bài đăng TikTok không khả dụng công khai")
+
+    imgs = []
+    for img_obj in ((item.get("imagePost") or {}).get("images") or []):
+        urls = (img_obj.get("imageURL") or {}).get("urlList") or []
+        if urls:
+            imgs.append(urls[0])
+    mus = item.get("music") or {}
+    vid = item.get("video") or {}
+    auth = item.get("author") or {}
+    return {
+        "title": item.get("desc") or f"TikTok_{item.get('id', '')}",
+        "author": {"nickname": auth.get("nickname") or auth.get("uniqueId") or "TikToker", "unique_id": auth.get("uniqueId") or ""},
+        "cover": vid.get("cover") or (imgs[0] if imgs else ""),
+        "origin_cover": vid.get("originCover") or "",
+        "duration": int(vid.get("duration") or 0),
+        "play": vid.get("playAddr") or "",
+        "hdplay": vid.get("downloadAddr") or vid.get("playAddr") or "",
+        "music": mus.get("playUrl") or "",
+        "music_info": {
+            "title": mus.get("title") or "",
+            "author": mus.get("authorName") or "",
+            "play": mus.get("playUrl") or "",
+            "duration": int(mus.get("duration") or 0),
+        },
+        "images": imgs,
+        "live_images": [],
+    }
+
+
+def download_tiktok_live_clips(live_urls: List[str], task_dir: str) -> List[str]:
+    """Tải các đoạn Live Photo .mp4 của bài TikTok Photo (nếu bài có và user bật dùng Live Photo)"""
+    live_files: List[str] = []
+    os.makedirs(task_dir, exist_ok=True)
+    for idx, lu in enumerate(live_urls[:35], 1):
+        if not lu:
+            continue
+        out_lp = os.path.join(task_dir, f"live_{idx:02d}.mp4")
+        if os.path.exists(out_lp) and verify_media_file(out_lp, require_video=True, min_bytes=5000):
+            live_files.append(out_lp)
+            continue
+        try:
+            download_stream_curl(lu, out_lp, headers={"Referer": "https://www.tiktok.com/"}, min_bytes=4000, timeout=60)
+            if verify_media_file(out_lp, require_video=True, min_bytes=4000):
+                live_files.append(out_lp)
+            else:
+                _cleanup_paths(out_lp)
+        except Exception:
+            _cleanup_paths(out_lp)
+    return live_files
+
+
+def download_tiktok_smart(
+    url: str,
+    task_id: int,
+    format_type: str = "video",
+    quality: str = "1080p",
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    ENGINE TIKTOK ĐA NĂNG KHÔNG LOGO (100% KHÔNG CẦN COOKIE):
+    - Hỗ trợ đầy đủ cả Video thường HD/4K KHÔNG LOGO và bài TIKTOK VIDEO ẢNH (Photo Mode / Slideshow).
+    - Với bài Video Ảnh: tự động tải trọn bộ ảnh gốc siêu nét + file ZIP toàn bộ ảnh + trọn bài nhạc MP3 gốc,
+      đồng thời dựng sẵn Video Slideshow MP4 đầy đủ nhạc theo tùy chỉnh của người dùng!
+    """
+    from PIL import Image, ImageOps
+    import io as _io
+    from core.database import get_setting
+    from core.processor import render_slideshow_video, package_photos_zip, _probe_media_duration
+
+    if progress_callback:
+        progress_callback(10.0, "Đang phân tích bài TikTok...")
+
+    try:
+        data = _tikwm_query(url)
+    except Exception as tw_err:
+        try:
+            data = _tiktok_html_backup_query(url)
+        except Exception:
+            raise tw_err
+
+    title = (data.get("title") or "").strip() or f"TikTok_{task_id}"
+    auth_obj = data.get("author") if isinstance(data.get("author"), dict) else {}
+    author = auth_obj.get("nickname") or auth_obj.get("unique_id") or (data.get("author") if isinstance(data.get("author"), str) else "") or "TikTok"
+    thumbnail = data.get("cover") or data.get("origin_cover") or ""
+    images = [u for u in (data.get("images") or []) if isinstance(u, str) and u.startswith("http")]
+    live_urls = [u for u in (data.get("live_images") or []) if isinstance(u, str) and u.startswith("http")]
+    music_info = data.get("music_info") if isinstance(data.get("music_info"), dict) else {}
+    music_url = data.get("music") or music_info.get("play") or ""
+    clean_name = _safe_filename(title, 50)
+
+    # ===== NHÁNH 1: BÀI TIKTOK VIDEO ẢNH / SLIDESHOW (PHOTO MODE) =====
+    if images:
+        task_dir = os.path.join(PHOTOS_DIR, f"task_{task_id}")
+        os.makedirs(task_dir, exist_ok=True)
+        photo_files: List[str] = []
+        total_imgs = len(images)
+
+        for idx, img_url in enumerate(images, 1):
+            if progress_callback:
+                pct = 15.0 + (idx / max(1, total_imgs)) * 40.0
+                progress_callback(pct, f"Tải ảnh {idx}/{total_imgs}...")
+            try:
+                ir = creq.get(img_url, headers={"Referer": "https://www.tiktok.com/"}, impersonate="chrome124", timeout=25)
+                if ir.status_code != 200 or len(ir.content) < 1500:
+                    continue
+                img_out = os.path.join(task_dir, f"anh_{idx:02d}.jpg")
+                # Nếu đã là JPEG chuẩn -> ghi nguyên bản không làm giảm nét; nếu WebP/PNG -> chuyển sạch sang JPG 95%
+                if ir.content[:2] == b"\xff\xd8":
+                    with open(img_out, "wb") as f:
+                        f.write(ir.content)
+                else:
+                    im = Image.open(_io.BytesIO(ir.content))
+                    im = ImageOps.exif_transpose(im).convert("RGB")
+                    im.save(img_out, format="JPEG", quality=95)
+                    im.close()
+                if os.path.exists(img_out) and os.path.getsize(img_out) > 1500:
+                    photo_files.append(img_out)
+            except Exception as img_e:
+                print(f"[TikTokPhoto] Bỏ qua ảnh {idx}: {img_e}")
+
+        if not photo_files:
+            raise Exception("Không thể tải ảnh từ bài đăng TikTok Slideshow này")
+
+        zip_path = os.path.join(PHOTOS_DIR, f"photos_{task_id}.zip")
+        package_photos_zip(photo_files, zip_path)
+
+        # Tải trọn vẹn nhạc nền MP3 của bài Photo
+        mp3_path = os.path.join(AUDIOS_DIR, f"clean_{task_id}.mp3")
+        if music_url:
+            if progress_callback:
+                progress_callback(62.0, "Đang tải trọn bài nhạc nền MP3...")
+            tmp_aud = os.path.join(AUDIOS_DIR, f"tmp_tk_{task_id}.bin")
+            try:
+                download_stream_curl(music_url, tmp_aud, headers={"Referer": "https://www.tiktok.com/"}, min_bytes=3000, timeout=120)
+                if os.path.exists(tmp_aud):
+                    ct_head = b""
+                    with open(tmp_aud, "rb") as af:
+                        ct_head = af.read(16)
+                    # Nếu là file MP3 (ID3 hoặc frame MPEG sync 0xFF 0xFB/0xF3/0xF2) -> giữ nguyên
+                    if ct_head.startswith(b"ID3") or (len(ct_head) >= 2 and ct_head[0] == 0xFF and (ct_head[1] & 0xE0) == 0xE0):
+                        if os.path.exists(mp3_path):
+                            os.remove(mp3_path)
+                        os.rename(tmp_aud, mp3_path)
+                    else:
+                        _extract_mp3_ffmpeg(tmp_aud, mp3_path)
+            except Exception as aud_e:
+                print(f"[TikTokPhoto] Cảnh báo tải nhạc nền: {aud_e}")
+            finally:
+                _cleanup_paths(tmp_aud)
+
+        has_music = os.path.exists(mp3_path) and verify_media_file(mp3_path, require_video=False, min_bytes=3000)
+        if not has_music:
+            _cleanup_paths(mp3_path)
+            mp3_path = ""
+
+        audio_dur = _probe_media_duration(mp3_path) if has_music else float(music_info.get("duration") or 0)
+        if not thumbnail:
+            thumbnail = images[0]
+
+        timing_mode = str(get_setting("slideshow_timing", "fit_music") or "fit_music")
+        sec_per_slide = float(get_setting("slideshow_sec_per_slide", 3.0) or 3.0)
+        sl_res = str(get_setting("slideshow_resolution", "1080x1920") or "1080x1920")
+        sl_trans = str(get_setting("slideshow_transition", "fade") or "fade")
+        sl_inc_music = bool(get_setting("slideshow_include_music", True))
+        sl_use_live = bool(get_setting("slideshow_use_live", False))
+
+        live_files: List[str] = []
+        if sl_use_live and live_urls:
+            live_files = download_tiktok_live_clips(live_urls, task_dir)
+
+        manifest = {
+            "is_slideshow": True,
+            "task_id": task_id,
+            "title": title,
+            "author": author,
+            "photo_files": [os.path.basename(p) for p in photo_files],
+            "photo_count": len(photo_files),
+            "live_urls": live_urls,
+            "live_files": [os.path.basename(lp) for lp in live_files],
+            "zip_path": zip_path,
+            "music_path": mp3_path,
+            "music_title": music_info.get("title") or "",
+            "music_author": music_info.get("author") or "",
+            "music_duration": round(audio_dur, 2),
+            "timing_mode": timing_mode,
+            "sec_per_slide": sec_per_slide,
+            "resolution": sl_res,
+            "transition": sl_trans,
+            "include_music": sl_inc_music,
+            "use_live": sl_use_live,
+            "cover_url": thumbnail,
+        }
+        manifest_path = os.path.join(task_dir, "manifest.json")
+        with open(manifest_path, "w", encoding="utf-8") as mf:
+            json.dump(manifest, mf, ensure_ascii=False, indent=2)
+
+        if format_type == "audio" or quality == "audio":
+            if not has_music:
+                raise Exception("Bài TikTok Photo này không có nhạc nền riêng để tách MP3")
+            if progress_callback:
+                progress_callback(100.0, "Hoàn tất MP3 + Ảnh")
+            return {
+                "title": title, "author": author, "thumbnail": thumbnail,
+                "duration": int(round(audio_dur)), "file_path": mp3_path,
+                "file_size": os.path.getsize(mp3_path), "platform": "tiktok",
+            }
+
+        # Render video MP4 slideshow có trọn vẹn nhạc nền
+        out_mp4 = os.path.join(VIDEOS_DIR, f"slideshow_{task_id}.mp4")
+        if progress_callback:
+            progress_callback(72.0, f"Đang ghép {len(photo_files)} ảnh + nhạc thành Video...")
+        render_slideshow_video(
+            photo_paths=photo_files,
+            output_path=out_mp4,
+            audio_path=mp3_path if has_music else None,
+            timing_mode=timing_mode,
+            sec_per_slide=sec_per_slide,
+            resolution=sl_res,
+            transition=sl_trans,
+            include_music=(sl_inc_music and has_music),
+            live_video_paths=live_files,
+            use_live=(sl_use_live and bool(live_files)),
+        )
+        if not verify_media_file(out_mp4, require_video=True):
+            _cleanup_paths(out_mp4)
+            raise Exception("Không thể dựng tệp video slideshow từ ảnh TikTok")
+
+        vid_dur = _probe_media_duration(out_mp4) or audio_dur
+        if progress_callback:
+            progress_callback(100.0, "Hoàn tất Video Ảnh + Nhạc")
+        return {
+            "title": title, "author": author, "thumbnail": thumbnail,
+            "duration": int(round(vid_dur)), "file_path": out_mp4,
+            "file_size": os.path.getsize(out_mp4), "platform": "tiktok",
+        }
+
+    # ===== NHÁNH 2: VIDEO TIKTOK THÔNG THƯỜNG (KHÔNG LOGO HD/SD) =====
+    duration = int(data.get("duration") or 0)
+    is_audio = (format_type == "audio" or quality == "audio")
+    if is_audio:
+        target_a = music_url or data.get("play") or data.get("hdplay")
+        if not target_a:
+            raise Exception("Không tìm thấy luồng âm thanh TikTok")
+        res = _finalize_video_or_audio(
+            target_a, task_id, title, author, thumbnail, "tiktok", format_type, quality,
+            headers={"Referer": "https://www.tiktok.com/"},
+            progress_callback=progress_callback,
+        )
+        res["duration"] = duration
+        return res
+
+    if quality == "720p":
+        candidates = [data.get("play"), data.get("hdplay")]
+    else:
+        candidates = [data.get("hdplay"), data.get("play")]
+
+    last_dl_err = None
+    for cand in [c for c in candidates if isinstance(c, str) and c.startswith("http")]:
+        try:
+            res = _finalize_video_or_audio(
+                cand, task_id, title, author, thumbnail, "tiktok", format_type, quality,
+                headers={"Referer": "https://www.tiktok.com/"},
+                progress_callback=progress_callback,
+            )
+            res["duration"] = duration
+            return res
+        except Exception as ce:
+            last_dl_err = ce
+            continue
+
+    raise Exception(str(last_dl_err) if last_dl_err else "Không có liên kết video TikTok sạch không logo")

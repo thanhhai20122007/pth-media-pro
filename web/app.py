@@ -22,6 +22,7 @@ from core.config import (
     DOWNLOADS_DIR,
     VIDEOS_DIR,
     AUDIOS_DIR,
+    PHOTOS_DIR,
     PROCESSED_DIR,
     WATERMARKED_DIR,
     COOKIE_FILE,
@@ -46,7 +47,11 @@ from core.processor import (
     compress_video,
     apply_custom_watermark,
     remux_clean_video,
+    render_slideshow_video,
+    package_photos_zip,
+    _probe_media_duration,
 )
+from core.bypass_engines import download_tiktok_live_clips
 from core.downloader import sanitize_filename, extract_playlist_or_channel
 from core.ai_engine import (
     apply_ai_autocaptions,
@@ -116,7 +121,7 @@ def get_build_id() -> str:
 
 
 SERVER_BUILD_ID = get_build_id()
-APP_VERSION = "V3.5 ULTRA"
+APP_VERSION = "V3.6 ULTRA"
 
 
 @app.middleware("http")
@@ -298,12 +303,18 @@ class SettingsRequest(BaseModel):
     zoom_factor: Optional[float] = None
     blur_background: Optional[bool] = None
     watermark_enabled: Optional[bool] = None
+    slideshow_timing: Optional[str] = None
+    slideshow_sec_per_slide: Optional[float] = None
+    slideshow_resolution: Optional[str] = None
+    slideshow_transition: Optional[str] = None
+    slideshow_include_music: Optional[bool] = None
+    slideshow_use_live: Optional[bool] = None
     custom_hashtags: Optional[str] = None
     max_concurrent_downloads: Optional[int] = None
 
 
 class CustomRenderRequest(BaseModel):
-    mode: str  # clean | compressed | watermarked | audio | processed
+    mode: str  # clean | compressed | watermarked | audio | processed | slideshow
     strip_metadata: Optional[bool] = True
     compress_height: Optional[int] = 720
     compress_crf: Optional[int] = 26
@@ -322,6 +333,12 @@ class CustomRenderRequest(BaseModel):
     speed_factor: Optional[float] = 1.02
     zoom_factor: Optional[float] = 1.02
     include_watermark: Optional[bool] = False
+    slideshow_timing: Optional[str] = "fit_music"
+    slideshow_sec_per_slide: Optional[float] = 3.0
+    slideshow_resolution: Optional[str] = "1080x1920"
+    slideshow_transition: Optional[str] = "fade"
+    slideshow_include_music: Optional[bool] = True
+    slideshow_use_live: Optional[bool] = False
 
 
 class OpenFolderRequest(BaseModel):
@@ -544,7 +561,90 @@ async def get_index():
     return HTMLResponse("<h1>PTH Media Pro - Đang tải giao diện...</h1>")
 
 
+def _get_task_photo_manifest(task_id: int) -> Optional[dict]:
+    """Đọc dữ liệu bộ ảnh & nhạc gốc của bài TikTok Video Ảnh (Slideshow) nếu có"""
+    task_dir = os.path.join(PHOTOS_DIR, f"task_{task_id}")
+    manifest_path = os.path.join(task_dir, "manifest.json")
+    manifest: dict = {}
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as mf:
+                manifest = json.load(mf)
+        except Exception:
+            manifest = {}
+
+    if not os.path.isdir(task_dir):
+        return None
+
+    rel_names = manifest.get("photo_files") or []
+    photo_paths: List[str] = []
+    for fn in rel_names:
+        fp = os.path.join(task_dir, fn)
+        if os.path.exists(fp):
+            photo_paths.append(fp)
+
+    if not photo_paths:
+        for fn in sorted(os.listdir(task_dir)):
+            if fn.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                photo_paths.append(os.path.join(task_dir, fn))
+
+    if not photo_paths:
+        return None
+
+    manifest["task_dir"] = task_dir
+    manifest["photo_abs_paths"] = photo_paths
+    manifest["photo_count"] = len(photo_paths)
+    manifest["is_slideshow"] = True
+    return manifest
+
+
+def _get_task_photos_payload(task_id: int) -> dict:
+    manifest = _get_task_photo_manifest(task_id)
+    if not manifest:
+        return {
+            "is_slideshow": False,
+            "photo_count": 0,
+            "photos": [],
+            "photos_zip_url": None,
+            "has_live_photos": False,
+            "slideshow_config": None,
+        }
+
+    photos_info = []
+    for idx, fp in enumerate(manifest["photo_abs_paths"], 1):
+        sz = os.path.getsize(fp) if os.path.exists(fp) else 0
+        mt = int(os.path.getmtime(fp)) if os.path.exists(fp) else 0
+        photos_info.append({
+            "index": idx,
+            "filename": os.path.basename(fp),
+            "file_size": sz,
+            "url": f"/api/tasks/{task_id}/photo/{idx}?v={mt}",
+            "download_url": f"/api/tasks/{task_id}/photo/{idx}?download=1",
+        })
+
+    return {
+        "is_slideshow": True,
+        "photo_count": len(photos_info),
+        "photos": photos_info,
+        "photos_zip_url": f"/api/download/{task_id}?type=photos_zip",
+        "has_live_photos": bool(manifest.get("live_urls") or manifest.get("live_files")),
+        "slideshow_config": {
+            "timing_mode": manifest.get("timing_mode", get_setting("slideshow_timing", "fit_music")),
+            "sec_per_slide": float(manifest.get("sec_per_slide", get_setting("slideshow_sec_per_slide", 3.0))),
+            "resolution": manifest.get("resolution", get_setting("slideshow_resolution", "1080x1920")),
+            "transition": manifest.get("transition", get_setting("slideshow_transition", "fade")),
+            "include_music": bool(manifest.get("include_music", get_setting("slideshow_include_music", True))),
+            "use_live": bool(manifest.get("use_live", get_setting("slideshow_use_live", False))),
+            "music_duration": float(manifest.get("music_duration", 0.0)),
+            "music_title": manifest.get("music_title", ""),
+        },
+    }
+
+
 def _is_audio_only_task(task: dict) -> bool:
+    slideshow_vid = os.path.join(VIDEOS_DIR, f"slideshow_{task['id']}.mp4")
+    if os.path.exists(slideshow_vid):
+        return False
     raw = (task.get("raw_path") or "").lower()
     if raw:
         return raw.endswith((".mp3", ".m4a", ".wav", ".opus", ".aac"))
@@ -574,13 +674,20 @@ def _find_existing_variant_path(task: dict, variant: Optional[str]) -> Optional[
     v = variant.lower().strip()
     if v in ("clean", "raw"):
         clean_nometa = os.path.join(PROCESSED_DIR, f"clean_nometa_{task_id}.mp4")
+        slideshow_mp4 = os.path.join(VIDEOS_DIR, f"slideshow_{task_id}.mp4")
         if os.path.exists(clean_nometa):
             return clean_nometa
+        if os.path.exists(slideshow_mp4):
+            return slideshow_mp4
         if raw_path and os.path.exists(raw_path):
             return raw_path
         if final_path and os.path.exists(final_path):
             return final_path
         return None
+
+    if v == "photos_zip":
+        zp = os.path.join(PHOTOS_DIR, f"photos_{task_id}.zip")
+        return zp if os.path.exists(zp) else None
 
     if v == "processed":
         cands = [os.path.join(PROCESSED_DIR, f"clean_{task_id}.mp4")]
@@ -637,15 +744,18 @@ _VARIANT_CATALOG = (
 )
 
 
-def _get_task_variants(task: dict, include_missing: bool = True) -> List[dict]:
+def _get_task_variants(task: dict, include_missing: bool = True, is_slideshow: Optional[bool] = None) -> List[dict]:
     """Liệt kê các phiên bản (gốc + đã chỉnh sửa) của tác vụ kèm dung lượng & link xem/tải"""
     task_id = task["id"]
     audio_only = _is_audio_only_task(task)
+    if is_slideshow is None:
+        is_slideshow = bool(_get_task_photo_manifest(task_id))
     items: List[dict] = []
 
     for key, label, media_type in _VARIANT_CATALOG:
         if audio_only and key in ("clean", "processed", "watermarked", "compressed", "anticopy", "captioned", "dubbed"):
             continue
+        effective_label = "Video Ảnh + Nhạc" if (is_slideshow and key == "clean") else label
         path = _find_existing_variant_path(task, key)
         exists = bool(path and os.path.exists(path))
         if not exists and not include_missing:
@@ -654,7 +764,7 @@ def _get_task_variants(task: dict, include_missing: bool = True) -> List[dict]:
         mtime = int(os.path.getmtime(path)) if exists else 0
         items.append({
             "key": key,
-            "label": label,
+            "label": effective_label,
             "media_type": media_type,
             "exists": exists,
             "file_size": size,
@@ -670,8 +780,12 @@ async def api_get_tasks(limit: int = 50, status: Optional[str] = None, session_i
     tasks = get_tasks(limit=limit, status=status, session_id=session_id)
     for t in tasks:
         t["audio_only"] = _is_audio_only_task(t)
+        pinfo = _get_task_photos_payload(t["id"])
+        t["is_slideshow"] = pinfo["is_slideshow"]
+        t["photo_count"] = pinfo["photo_count"]
+        t["photos_zip_url"] = pinfo["photos_zip_url"]
         if t.get("status") in ("DONE", "READY"):
-            t["available_variants"] = _get_task_variants(t, include_missing=False)
+            t["available_variants"] = _get_task_variants(t, include_missing=False, is_slideshow=pinfo["is_slideshow"])
         else:
             t["available_variants"] = []
     return {"tasks": tasks}
@@ -682,9 +796,10 @@ async def api_get_task_variants(task_id: int):
     task = get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ")
-    variants = _get_task_variants(task, include_missing=True)
+    pinfo = _get_task_photos_payload(task_id)
+    variants = _get_task_variants(task, include_missing=True, is_slideshow=pinfo["is_slideshow"])
     audio_only = _is_audio_only_task(task)
-    default_v = "audio" if audio_only else (
+    default_v = "audio" if (audio_only and not pinfo["is_slideshow"]) else (
         next((k for k in ("watermarked", "processed", "clean") if any(v["key"] == k and v["exists"] and task.get("final_path") == _find_existing_variant_path(task, k) for v in variants)), None)
         or next((v["key"] for v in variants if v["exists"]), "clean")
     )
@@ -694,26 +809,47 @@ async def api_get_task_variants(task_id: int):
         "audio_only": audio_only,
         "default_variant": default_v,
         "variants": variants,
+        **pinfo,
     }
+
+
+@app.get("/api/tasks/{task_id}/photo/{photo_index}")
+async def api_get_task_single_photo(task_id: int, photo_index: int, download: int = 0):
+    """Xem trước hoặc tải lẻ từng ảnh gốc độ nét tối đa từ bài TikTok Video Ảnh"""
+    manifest = _get_task_photo_manifest(task_id)
+    if not manifest:
+        raise HTTPException(status_code=404, detail="Tác vụ này không có ảnh slideshow")
+    paths = manifest["photo_abs_paths"]
+    if photo_index < 1 or photo_index > len(paths):
+        raise HTTPException(status_code=404, detail="Không tìm thấy chỉ số ảnh yêu cầu")
+    fp = paths[photo_index - 1]
+    if not os.path.exists(fp):
+        raise HTTPException(status_code=404, detail="Tệp ảnh không còn tồn tại")
+    ext = os.path.splitext(fp)[1].lower()
+    mtype = "image/png" if ext == ".png" else ("image/webp" if ext == ".webp" else "image/jpeg")
+    if download:
+        return FileResponse(path=fp, filename=f"tiktok_{task_id}_anh_{photo_index:02d}{ext}", media_type="application/octet-stream")
+    return FileResponse(path=fp, media_type=mtype, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/tasks/{task_id}/render-custom")
 async def api_render_custom_variant(task_id: int, req: CustomRenderRequest):
     """
-    Chỉnh sửa tùy chỉnh cho bất kỳ tính năng nào trong 4 chế độ (Video Sạch/Nén, Đóng Dấu, Tách MP3, Lách 9:16),
+    Chỉnh sửa tùy chỉnh cho bất kỳ tính năng nào (Video Sạch/Nén, Đóng Dấu, Tách MP3, Lách 9:16, TikTok Video Ảnh Slideshow),
     lưu bản đã chỉnh sửa ra đĩa để có thể xem trước ngay và tải về sau bất cứ lúc nào!
     """
     task = get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ")
 
+    mode = (req.mode or "").lower().strip()
+    manifest = _get_task_photo_manifest(task_id)
     raw_src = task.get("raw_path")
     fin_src = task.get("final_path")
     src_path = raw_src if (raw_src and os.path.exists(raw_src)) else fin_src
-    if not src_path or not os.path.exists(src_path):
+    if mode != "slideshow" and (not src_path or not os.path.exists(src_path)):
         raise HTTPException(status_code=400, detail="Không tìm thấy tệp gốc trên máy chủ để chỉnh sửa")
 
-    mode = (req.mode or "").lower().strip()
     audio_only = _is_audio_only_task(task)
     if audio_only and mode in ("clean", "compressed", "watermarked", "processed"):
         raise HTTPException(status_code=400, detail="Tác vụ này chỉ có luồng âm thanh MP3, không thể chỉnh sửa hình ảnh video")
@@ -795,6 +931,66 @@ async def api_render_custom_variant(task_id: int, req: CustomRenderRequest):
             update_task(task_id, final_path=out_path, file_size=os.path.getsize(out_path), status="READY", speed="Đã lách 9:16", progress=100.0)
             return {"variant": "processed", "path": out_path, "label": "Bản Đã Lách Bản Quyền"}
 
+        if mode == "slideshow":
+            if not manifest:
+                raise HTTPException(status_code=400, detail="Tác vụ này không có bộ ảnh slideshow gốc để ghép lại")
+            out_path = os.path.join(VIDEOS_DIR, f"slideshow_{task_id}.mp4")
+            clean_nometa = os.path.join(PROCESSED_DIR, f"clean_nometa_{task_id}.mp4")
+            if os.path.exists(clean_nometa):
+                try:
+                    os.remove(clean_nometa)
+                except Exception:
+                    pass
+            mp3_src = manifest.get("music_path") or _find_existing_variant_path(task, "audio")
+            use_live_flag = bool(req.slideshow_use_live)
+            live_files: List[str] = []
+            if use_live_flag and manifest.get("live_urls"):
+                live_files = download_tiktok_live_clips(manifest.get("live_urls") or [], manifest["task_dir"])
+
+            render_slideshow_video(
+                photo_paths=manifest["photo_abs_paths"],
+                output_path=out_path,
+                audio_path=mp3_src if (mp3_src and os.path.exists(mp3_src)) else None,
+                timing_mode=req.slideshow_timing or "fit_music",
+                sec_per_slide=float(req.slideshow_sec_per_slide or 3.0),
+                resolution=req.slideshow_resolution or "1080x1920",
+                transition=req.slideshow_transition or "fade",
+                include_music=bool(req.slideshow_include_music if req.slideshow_include_music is not None else True),
+                live_video_paths=live_files,
+                use_live=(use_live_flag and bool(live_files)),
+            )
+            # Cập nhật lại manifest với thông số vừa tùy chỉnh
+            try:
+                manifest_json_path = os.path.join(manifest["task_dir"], "manifest.json")
+                with open(manifest_json_path, "r", encoding="utf-8") as mf:
+                    m_raw = json.load(mf)
+                m_raw.update({
+                    "timing_mode": req.slideshow_timing or "fit_music",
+                    "sec_per_slide": float(req.slideshow_sec_per_slide or 3.0),
+                    "resolution": req.slideshow_resolution or "1080x1920",
+                    "transition": req.slideshow_transition or "fade",
+                    "include_music": bool(req.slideshow_include_music if req.slideshow_include_music is not None else True),
+                    "use_live": use_live_flag,
+                })
+                with open(manifest_json_path, "w", encoding="utf-8") as mf:
+                    json.dump(m_raw, mf, ensure_ascii=False, indent=2)
+            except Exception:
+                pass
+
+            dur_s = int(round(_probe_media_duration(out_path)))
+            upd_kwargs = {
+                "final_path": out_path,
+                "file_size": os.path.getsize(out_path),
+                "duration": dur_s,
+                "status": "DONE",
+                "speed": "Hoàn tất",
+                "progress": 100.0,
+            }
+            if not raw_src or str(raw_src).lower().endswith(".mp3") or str(raw_src) == out_path:
+                upd_kwargs["raw_path"] = out_path
+            update_task(task_id, **upd_kwargs)
+            return {"variant": "clean", "path": out_path, "label": "Video Ảnh + Nhạc"}
+
         raise ValueError(f"Chế độ chỉnh sửa không hợp lệ: {mode}")
 
     try:
@@ -804,7 +1000,8 @@ async def api_render_custom_variant(task_id: int, req: CustomRenderRequest):
         mtime = int(os.path.getmtime(out_path)) if os.path.exists(out_path) else int(time.time())
         size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
         updated_task = get_task(task_id) or task
-        variants = _get_task_variants(updated_task, include_missing=True)
+        pinfo = _get_task_photos_payload(task_id)
+        variants = _get_task_variants(updated_task, include_missing=True, is_slideshow=pinfo["is_slideshow"])
         broadcast_sync({"event": "task_done", "session_id": sid, "data": {"id": task_id, "session_id": sid, "variant": variant}})
         return {
             "status": "success",
@@ -814,6 +1011,7 @@ async def api_render_custom_variant(task_id: int, req: CustomRenderRequest):
             "stream_url": f"/media/stream/{task_id}?variant={variant}&v={mtime}",
             "download_url": f"/api/download/{task_id}?type={variant}",
             "variants": variants,
+            **pinfo,
         }
     except HTTPException:
         raise
@@ -1650,9 +1848,37 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
                 except Exception as e:
                     raise HTTPException(status_code=500, detail=f"Lỗi đóng dấu bản quyền: {str(e)[:150]}")
 
+    elif type == "photos_zip":
+        manifest = _get_task_photo_manifest(task_id)
+        if not manifest:
+            raise HTTPException(status_code=404, detail="Tác vụ này không có ảnh slideshow")
+        zip_path = os.path.join(PHOTOS_DIR, f"photos_{task_id}.zip")
+        if not os.path.exists(zip_path):
+            package_photos_zip(manifest["photo_abs_paths"], zip_path)
+        return FileResponse(
+            path=zip_path,
+            filename=f"anh_tiktok_{title}_{task_id}.zip",
+            media_type="application/zip",
+        )
+
     elif type in ("clean", "raw"):
-        # Video sạch gốc không logo (ưu tiên bản đã xóa metadata nếu user vừa tạo)
+        # Video sạch gốc không logo (hoặc Video Ảnh Slideshow + Nhạc)
         target_path = _find_existing_variant_path(task, "clean")
+        if (not target_path or str(target_path).lower().endswith(".mp3")) and _get_task_photo_manifest(task_id):
+            manifest = _get_task_photo_manifest(task_id)
+            out_slide = os.path.join(VIDEOS_DIR, f"slideshow_{task_id}.mp4")
+            mp3_src = manifest.get("music_path") or _find_existing_variant_path(task, "audio")
+            target_path = await asyncio.to_thread(
+                render_slideshow_video,
+                photo_paths=manifest["photo_abs_paths"],
+                output_path=out_slide,
+                audio_path=mp3_src if (mp3_src and os.path.exists(mp3_src)) else None,
+                timing_mode=manifest.get("timing_mode", "fit_music"),
+                sec_per_slide=float(manifest.get("sec_per_slide", 3.0)),
+                resolution=manifest.get("resolution", "1080x1920"),
+                transition=manifest.get("transition", "fade"),
+                include_music=bool(manifest.get("include_music", True)),
+            )
     else:
         # Mặc định lấy bản hoàn chỉnh mới nhất
         target_path = _find_existing_variant_path(task, None)

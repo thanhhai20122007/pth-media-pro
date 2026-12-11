@@ -4,8 +4,9 @@ import os
 import re
 import glob
 import time
+import shutil
 from typing import Dict, List, Optional, Any
-from core.config import DB_PATH, DEFAULT_SETTINGS, PROCESSED_DIR, WATERMARKED_DIR, AUDIOS_DIR
+from core.config import DB_PATH, DEFAULT_SETTINGS, PROCESSED_DIR, WATERMARKED_DIR, AUDIOS_DIR, PHOTOS_DIR
 
 
 def get_db():
@@ -269,9 +270,13 @@ def delete_task(task_id: int, delete_file: bool = False) -> bool:
             os.path.join(PROCESSED_DIR, f"dubbed_{task_id}.mp4"),
             os.path.join(PROCESSED_DIR, f"anticopy_{task_id}.mp4"),
             os.path.join(AUDIOS_DIR, f"clean_{task_id}.mp3"),
+            os.path.join(PHOTOS_DIR, f"photos_{task_id}.zip"),
         ]
         candidates.extend(glob.glob(os.path.join(AUDIOS_DIR, f"*_{task_id}.mp3")))
         candidates.extend(glob.glob(os.path.join(AUDIOS_DIR, f"audio_{task_id}_*.mp3")))
+        photo_dir = os.path.join(PHOTOS_DIR, f"task_{task_id}")
+        if os.path.isdir(photo_dir):
+            shutil.rmtree(photo_dir, ignore_errors=True)
         for p in set(candidates):
             if p and os.path.exists(p):
                 try:

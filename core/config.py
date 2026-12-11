@@ -21,6 +21,7 @@ if os.path.exists(BIN_DIR) and BIN_DIR not in os.environ.get("PATH", ""):
 DOWNLOADS_DIR = os.path.join(BASE_DIR, "downloads")
 VIDEOS_DIR = os.path.join(DOWNLOADS_DIR, "videos")
 AUDIOS_DIR = os.path.join(DOWNLOADS_DIR, "audios")
+PHOTOS_DIR = os.path.join(DOWNLOADS_DIR, "photos")
 PROCESSED_DIR = os.path.join(DOWNLOADS_DIR, "processed")
 WATERMARKED_DIR = os.path.join(DOWNLOADS_DIR, "watermarked")
 
@@ -42,6 +43,7 @@ for folder in (
     DOWNLOADS_DIR,
     VIDEOS_DIR,
     AUDIOS_DIR,
+    PHOTOS_DIR,
     PROCESSED_DIR,
     WATERMARKED_DIR,
     DATA_DIR,
@@ -85,7 +87,7 @@ DEFAULT_SETTINGS = {
     "auto_compress": False,
     "compress_crf": 26,
     "compress_height": 720,
-    "download_mode": "video",  # video | watermarked | audio | processed
+    "download_mode": "video",  # video | watermarked | audio | processed | slideshow
     "target_resolution": "1080x1920",  # 1080x1920 (9:16) | original
     "reup_crop_mode": "blur",  # blur | black | fill
     "reup_mirror": False,
@@ -105,6 +107,12 @@ DEFAULT_SETTINGS = {
     "watermark_opacity": 0.85,
     "audio_bitrate": "320k",
     "audio_speed": 1.0,
+    "slideshow_timing": "fit_music",  # fit_music | per_slide_loop | per_slide_trim
+    "slideshow_sec_per_slide": 3.0,
+    "slideshow_resolution": "1080x1920",  # 1080x1920 | original
+    "slideshow_transition": "fade",  # fade | cut
+    "slideshow_include_music": True,
+    "slideshow_use_live": False,
     "custom_hashtags": "#xuhuong #viral #reels #shorts",
     "max_concurrent_downloads": 4,  # Số tác vụ tải song song cùng lúc (1-10)
     "web_port": 5000,

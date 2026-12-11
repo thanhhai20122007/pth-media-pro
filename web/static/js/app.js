@@ -362,6 +362,17 @@ function syncControlsFromSettings(settings) {
     setChk('inlineReupMirror', settings.reup_mirror);
     setChk('inlineReupWm', settings.reup_include_watermark);
 
+    // Sync inline TikTok Slideshow customizer
+    setVal('inlineSlideTiming', settings.slideshow_timing || 'fit_music');
+    if (settings.slideshow_sec_per_slide !== undefined) {
+        const sVal = Number(settings.slideshow_sec_per_slide).toFixed(1);
+        setVal('inlineSlideSec', ['2.0', '3.0', '4.0', '5.0', '6.0'].includes(sVal) ? sVal : '3.0');
+    }
+    setVal('inlineSlideRes', settings.slideshow_resolution || '1080x1920');
+    setVal('inlineSlideTrans', settings.slideshow_transition || 'fade');
+    setChk('inlineSlideMusic', settings.slideshow_include_music !== undefined ? settings.slideshow_include_music : true);
+    setChk('inlineSlideLive', settings.slideshow_use_live ?? false);
+
     // Sync watermarkModal controls
     setVal('wmTextInput', settings.watermark_text || '@PTH_Media');
     setVal('wmFontSize', settings.watermark_font_size || 36);
@@ -537,6 +548,13 @@ function onDownloadModeChange(mode) {
             text: 'text-purple-400',
             icon: 'fa-solid fa-wand-magic-sparkles text-purple-400',
         },
+        slideshow: {
+            id: 'inlineCfgSlideshow',
+            title: 'Tùy chỉnh: TikTok Video Ảnh & Nhạc (Slideshow)',
+            border: 'border-sky-500/35',
+            text: 'text-sky-400',
+            icon: 'fa-solid fa-images text-sky-400',
+        },
     };
     const cfg = panels[mode] || panels.video;
 
@@ -594,6 +612,12 @@ function collectInlineSettingsPayload(mode) {
         zoom_factor: parseFloat(document.getElementById('inlineReupZoom')?.value || '1.02'),
         reup_mirror: document.getElementById('inlineReupMirror')?.checked ?? false,
         reup_include_watermark: document.getElementById('inlineReupWm')?.checked ?? false,
+        slideshow_timing: document.getElementById('inlineSlideTiming')?.value || 'fit_music',
+        slideshow_sec_per_slide: parseFloat(document.getElementById('inlineSlideSec')?.value || '3.0'),
+        slideshow_resolution: document.getElementById('inlineSlideRes')?.value || '1080x1920',
+        slideshow_transition: document.getElementById('inlineSlideTrans')?.value || 'fade',
+        slideshow_include_music: document.getElementById('inlineSlideMusic')?.checked ?? true,
+        slideshow_use_live: document.getElementById('inlineSlideLive')?.checked ?? false,
     };
 }
 
@@ -678,9 +702,18 @@ function renderTasks() {
         const titleText = task.title || task.url;
         const variants = Array.isArray(task.available_variants) ? task.available_variants : [];
         const hasWatermarked = variants.some(v => v.key === 'watermarked');
+        const isSlideshow = Boolean(task.is_slideshow && task.photo_count > 0);
 
-        const variantChipsHtml = isDone && variants.length > 0 ? `
+        const photoGalleryChip = (isDone && isSlideshow) ? `
+            <button type="button" onclick="openPlayerEditor(${task.id}, 'photos', false)" class="px-2 py-0.5 rounded-md bg-sky-500/20 hover:bg-sky-500/35 text-[10px] font-bold text-sky-300 border border-sky-400/35 flex items-center space-x-1 transition" title="Xem & tải từng ảnh gốc">
+                <i class="fa-solid fa-images text-sky-400"></i>
+                <span>${task.photo_count} Ảnh Gốc</span>
+            </button>
+        ` : '';
+
+        const variantChipsHtml = isDone && (variants.length > 0 || isSlideshow) ? `
             <div class="flex flex-wrap items-center gap-1 pt-1">
+                ${photoGalleryChip}
                 ${variants.map(v => `
                     <button type="button" onclick="openPlayerEditor(${task.id}, '${v.key}', false)" class="px-2 py-0.5 rounded-md bg-slate-800/90 hover:bg-indigo-600/30 text-[10px] font-semibold text-emerald-300 border border-emerald-500/25 flex items-center space-x-1 transition" title="Nhấn để xem trước bản ${v.label}">
                         <i class="fa-solid ${v.media_type === 'audio' ? 'fa-music text-teal-400' : 'fa-circle-play text-emerald-400'}"></i>
@@ -750,13 +783,30 @@ function renderTasks() {
                                     <i class="fa-solid fa-cloud-arrow-down"></i>
                                     <span>Tải MP3 Về Máy</span>
                                 </a>
+                                ${isSlideshow ? `
+                                    <button onclick="openPlayerEditor(${task.id}, 'photos', true)" class="py-2 px-3 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 text-xs font-bold transition flex items-center space-x-1.5 border border-sky-500/35 active:scale-95">
+                                        <i class="fa-solid fa-images"></i>
+                                        <span>Xem &amp; Tải ${task.photo_count} Ảnh</span>
+                                    </button>
+                                    <a href="/api/download/${task.id}?type=clean" download class="py-2 px-3 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-xs font-bold transition flex items-center space-x-1.5 border border-emerald-500/30 active:scale-95">
+                                        <i class="fa-solid fa-video"></i>
+                                        <span>Ghép Video + Nhạc</span>
+                                    </a>
+                                ` : ''}
                             </div>
                         ` : `
-                            <div class="grid grid-cols-2 sm:grid-cols-5 gap-1.5 flex-1">
-                                <a href="/api/download/${task.id}?type=clean" download class="py-2 px-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 hover:text-emerald-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-emerald-500/30 text-center active:scale-95" title="Tải video sạch gốc không logo">
+                            <div class="grid grid-cols-2 ${isSlideshow ? 'sm:grid-cols-6' : 'sm:grid-cols-5'} gap-1.5 flex-1">
+                                <a href="/api/download/${task.id}?type=clean" download class="py-2 px-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 hover:text-emerald-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-emerald-500/30 text-center active:scale-95" title="${isSlideshow ? 'Tải Video Ảnh Slideshow có đủ nhạc nền' : 'Tải video sạch gốc không logo'}">
                                     <i class="fa-solid fa-video"></i>
-                                    <span>Video Sạch</span>
+                                    <span>${isSlideshow ? 'Video + Nhạc' : 'Video Sạch'}</span>
                                 </a>
+
+                                ${isSlideshow ? `
+                                    <button onclick="openPlayerEditor(${task.id}, 'photos', false)" class="py-2 px-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 hover:text-white text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-sky-500/35 text-center active:scale-95" title="Xem trước và tải ảnh gốc (hoặc gói ZIP)">
+                                        <i class="fa-solid fa-images"></i>
+                                        <span>Tải ${task.photo_count} Ảnh</span>
+                                    </button>
+                                ` : ''}
 
                                 <a href="/api/download/${task.id}?type=processed" download class="py-2 px-2 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-400 hover:text-purple-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-purple-500/30 text-center active:scale-95" title="Tải video 9:16 đã lách bản quyền">
                                     <i class="fa-solid fa-wand-magic-sparkles"></i>
@@ -1108,9 +1158,11 @@ function openCurrentVideoFolder() {
     }
 }
 
-// ==================== VIDEO / AUDIO PREVIEW & CUSTOM EDITOR STUDIO ====================
+// ==================== VIDEO / AUDIO / SLIDESHOW PREVIEW & CUSTOM EDITOR STUDIO ====================
 let currentPreviewVariants = [];
 let currentActiveVariantKey = 'clean';
+let currentPreviewPhotos = [];
+let currentPreviewPhotoMeta = null;
 
 function playVideo(taskId, encodedPath, encodedTitle) {
     if (taskId) {
@@ -1128,6 +1180,7 @@ function playVideo(taskId, encodedPath, encodedTitle) {
     if (titleEl) titleEl.textContent = title;
     document.getElementById('playerVideoWrap')?.classList.remove('hidden');
     document.getElementById('playerAudioWrap')?.classList.add('hidden');
+    document.getElementById('playerPhotosWrap')?.classList.add('hidden');
     if (video) {
         video.src = `/media/preview?path=${encodeURIComponent(rawPath)}`;
         video.load();
@@ -1136,7 +1189,7 @@ function playVideo(taskId, encodedPath, encodedTitle) {
     modal?.classList.remove('hidden');
 }
 
-function populatePlayerEditorDefaults() {
+function populatePlayerEditorDefaults(meta = null) {
     const s = globalSettingsCache || {};
     const setVal = (id, v) => {
         const el = document.getElementById(id);
@@ -1169,12 +1222,63 @@ function populatePlayerEditorDefaults() {
     setVal('pedReupZoom', document.getElementById('inlineReupZoom')?.value || '1.02');
     setChk('pedReupMirror', document.getElementById('inlineReupMirror')?.checked ?? s.reup_mirror ?? false);
     setChk('pedReupIncludeWm', document.getElementById('inlineReupWm')?.checked ?? s.reup_include_watermark ?? false);
+
+    // Slideshow defaults
+    const sc = (meta && meta.slideshow_config) || {};
+    setVal('pedSlideTiming', sc.timing_mode || document.getElementById('inlineSlideTiming')?.value || s.slideshow_timing || 'fit_music');
+    setVal('pedSlideSec', String(Math.round(sc.sec_per_slide || parseFloat(document.getElementById('inlineSlideSec')?.value || s.slideshow_sec_per_slide || 3))));
+    setVal('pedSlideRes', sc.resolution || document.getElementById('inlineSlideRes')?.value || s.slideshow_resolution || '1080x1920');
+    setVal('pedSlideTrans', sc.transition || document.getElementById('inlineSlideTrans')?.value || s.slideshow_transition || 'fade');
+    setChk('pedSlideMusic', sc.include_music !== undefined ? sc.include_music : (s.slideshow_include_music ?? true));
+    setChk('pedSlideLive', sc.use_live !== undefined ? sc.use_live : (s.slideshow_use_live ?? false));
+    const liveWrap = document.getElementById('pedSlideLiveWrap');
+    if (liveWrap) liveWrap.classList.toggle('hidden', !(meta && meta.has_live_photos));
+}
+
+function renderPlayerPhotosGallery(data) {
+    const grid = document.getElementById('playerPhotosGrid');
+    const heading = document.getElementById('playerPhotosHeading');
+    const zipBtn = document.getElementById('playerPhotosZipBtn');
+    const mp3Btn = document.getElementById('playerPhotosMp3Btn');
+    if (!grid) return;
+
+    const photos = Array.isArray(data?.photos) ? data.photos : [];
+    const taskId = data?.task_id || currentPreviewTaskId;
+    if (heading) heading.textContent = `Bộ Ảnh Gốc Sắc Nét (${photos.length} ảnh)`;
+    if (zipBtn && taskId) {
+        zipBtn.href = data?.photos_zip_url || `/api/download/${taskId}?type=photos_zip`;
+    }
+    if (mp3Btn && taskId) {
+        mp3Btn.href = `/api/download/${taskId}?type=audio`;
+    }
+
+    if (photos.length === 0) {
+        grid.innerHTML = '<div class="col-span-full text-center py-6 text-slate-500 text-xs">Chưa có ảnh gốc trong tác vụ này.</div>';
+        return;
+    }
+
+    grid.innerHTML = photos.map(ph => `
+        <div class="bg-slate-900 border border-slate-800 rounded-xl overflow-hidden flex flex-col">
+            <a href="${ph.url}" target="_blank" class="aspect-[3/4] bg-black flex items-center justify-center overflow-hidden group" title="Mở ảnh #${ph.index} cỡ gốc">
+                <img src="${ph.url}" alt="Ảnh ${ph.index}" class="w-full h-full object-contain group-hover:scale-105 transition duration-300" loading="lazy">
+            </a>
+            <div class="p-2 flex items-center justify-between gap-1 text-[11px] border-t border-slate-800">
+                <span class="text-slate-400 font-medium">#${ph.index} • ${formatBytes(ph.file_size)}</span>
+                <a href="${ph.download_url}" download class="px-2 py-1 rounded bg-sky-600/30 hover:bg-sky-600 text-sky-300 hover:text-white font-bold flex items-center space-x-1 transition">
+                    <i class="fa-solid fa-download"></i>
+                    <span>Tải Ảnh</span>
+                </a>
+            </div>
+        </div>
+    `).join('');
 }
 
 async function openPlayerEditor(taskId, defaultVariant = null, openEditor = false) {
     currentPreviewTaskId = taskId;
     const task = tasksCache.find(t => t.id === taskId) || {};
     currentPreviewPath = task.final_path || task.raw_path || '';
+    currentPreviewPhotos = [];
+    currentPreviewPhotoMeta = null;
 
     const modal = document.getElementById('playerModal');
     const titleEl = document.getElementById('playerTitle');
@@ -1197,6 +1301,27 @@ async function openPlayerEditor(taskId, defaultVariant = null, openEditor = fals
         const data = await res.json();
         if (res.ok && Array.isArray(data.variants)) {
             currentPreviewVariants = data.variants;
+            currentPreviewPhotos = Array.isArray(data.photos) ? data.photos : [];
+            currentPreviewPhotoMeta = data;
+            populatePlayerEditorDefaults(data);
+
+            const isSl = Boolean(data.is_slideshow && currentPreviewPhotos.length > 0);
+            document.getElementById('pedBtnSlideshow')?.classList.toggle('hidden', !isSl);
+            const dlZipEl = document.getElementById('playerDlPhotosZip');
+            if (dlZipEl) {
+                dlZipEl.classList.toggle('hidden', !isSl);
+                if (isSl) dlZipEl.href = data.photos_zip_url || `/api/download/${taskId}?type=photos_zip`;
+            }
+            const cleanLbl = document.querySelector('#playerDlClean span');
+            if (cleanLbl) cleanLbl.textContent = isSl ? 'Video + Nhạc' : 'Video Sạch';
+
+            if (isSl) {
+                renderPlayerPhotosGallery(data);
+                if (openEditor) switchPlayerEditTab('slideshow');
+            } else {
+                switchPlayerEditTab('clean');
+            }
+
             const pick = defaultVariant || data.default_variant || 'clean';
             renderPlayerVariantTabs(pick);
             loadVariantIntoPlayer(pick);
@@ -1210,7 +1335,19 @@ async function openPlayerEditor(taskId, defaultVariant = null, openEditor = fals
 function renderPlayerVariantTabs(activeKey) {
     const bar = document.getElementById('playerVariantBar');
     if (!bar) return;
-    bar.innerHTML = currentPreviewVariants.map(v => {
+
+    const tabs = [...currentPreviewVariants];
+    if (currentPreviewPhotos.length > 0) {
+        tabs.unshift({
+            key: 'photos',
+            label: `Thư Viện Ảnh (${currentPreviewPhotos.length} ảnh)`,
+            media_type: 'photos',
+            exists: true,
+            file_size: currentPreviewPhotos.reduce((acc, p) => acc + (p.file_size || 0), 0),
+        });
+    }
+
+    bar.innerHTML = tabs.map(v => {
         const isActive = v.key === activeKey;
         const sizeTxt = v.exists ? ` (${formatBytes(v.file_size)})` : ' (Chưa tạo)';
         const cls = isActive
@@ -1218,14 +1355,20 @@ function renderPlayerVariantTabs(activeKey) {
             : (v.exists
                 ? 'px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-emerald-500/35 text-[11px] font-semibold flex items-center space-x-1.5 transition'
                 : 'px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 text-slate-400 border border-dashed border-slate-700 text-[11px] font-medium flex items-center space-x-1.5 transition');
-        const dot = v.exists
-            ? '<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>'
-            : '<i class="fa-solid fa-plus text-[9px] text-slate-500"></i>';
+        const dot = v.key === 'photos'
+            ? '<i class="fa-solid fa-images text-[10px] text-sky-400"></i>'
+            : (v.exists
+                ? '<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>'
+                : '<i class="fa-solid fa-plus text-[9px] text-slate-500"></i>');
         return `<button type="button" onclick="onClickVariantPill('${v.key}')" class="${cls}">${dot}<span>${v.label}${sizeTxt}</span></button>`;
     }).join('');
 }
 
 function onClickVariantPill(variantKey) {
+    if (variantKey === 'photos') {
+        loadVariantIntoPlayer('photos');
+        return;
+    }
     const info = currentPreviewVariants.find(v => v.key === variantKey);
     if (info && info.exists) {
         loadVariantIntoPlayer(variantKey);
@@ -1234,7 +1377,8 @@ function onClickVariantPill(variantKey) {
         const sec = document.getElementById('playerCustomizerSection');
         if (sec) sec.classList.remove('hidden');
         const mapTab = { clean: 'clean', compressed: 'clean', watermarked: 'watermarked', audio: 'audio', processed: 'processed' };
-        switchPlayerEditTab(mapTab[variantKey] || 'clean');
+        const tabKey = (variantKey === 'clean' && currentPreviewPhotos.length > 0) ? 'slideshow' : (mapTab[variantKey] || 'clean');
+        switchPlayerEditTab(tabKey);
         if (variantKey === 'compressed') {
             const act = document.getElementById('pedCleanAction');
             if (act) act.value = 'compressed';
@@ -1248,15 +1392,39 @@ function loadVariantIntoPlayer(variantKey) {
     currentActiveVariantKey = variantKey;
     renderPlayerVariantTabs(variantKey);
 
-    const info = currentPreviewVariants.find(v => v.key === variantKey) || { key: variantKey, label: variantKey, media_type: variantKey === 'audio' ? 'audio' : 'video', exists: true };
     const badge = document.getElementById('playerActiveBadge');
     const statusEl = document.getElementById('playerPreviewStatus');
     const dlCurrent = document.getElementById('playerDlCurrent');
     const dlCurrentLbl = document.getElementById('playerDlCurrentLabel');
     const videoWrap = document.getElementById('playerVideoWrap');
     const audioWrap = document.getElementById('playerAudioWrap');
+    const photosWrap = document.getElementById('playerPhotosWrap');
     const video = document.getElementById('videoElement');
     const audio = document.getElementById('audioElement');
+
+    if (variantKey === 'photos') {
+        if (video) { video.pause(); video.removeAttribute('src'); }
+        if (audio) { audio.pause(); audio.removeAttribute('src'); }
+        videoWrap?.classList.add('hidden');
+        audioWrap?.classList.add('hidden');
+        photosWrap?.classList.remove('hidden');
+        if (badge) badge.textContent = `Thư Viện ${currentPreviewPhotos.length} Ảnh`;
+        if (statusEl) statusEl.textContent = `Đang xem ${currentPreviewPhotos.length} ảnh gốc sắc nét`;
+        if (dlCurrent && currentPreviewTaskId) {
+            if (currentPreviewPhotos.length === 1 && currentPreviewPhotos[0].download_url) {
+                dlCurrent.href = currentPreviewPhotos[0].download_url;
+                if (dlCurrentLbl) dlCurrentLbl.textContent = 'Tải Ảnh Gốc Về Máy';
+            } else {
+                dlCurrent.href = `/api/download/${currentPreviewTaskId}?type=photos_zip`;
+                if (dlCurrentLbl) dlCurrentLbl.textContent = `Tải Trọn Bộ ${currentPreviewPhotos.length} Ảnh (.ZIP)`;
+            }
+        }
+        return;
+    }
+
+    photosWrap?.classList.add('hidden');
+
+    const info = currentPreviewVariants.find(v => v.key === variantKey) || { key: variantKey, label: variantKey, media_type: variantKey === 'audio' ? 'audio' : 'video', exists: true };
 
     if (badge) badge.textContent = info.label || variantKey;
     if (statusEl) {
@@ -1315,14 +1483,16 @@ function switchPlayerEditTab(tab) {
         watermarked: { div: 'pedTabWatermarked', btn: 'pedBtnWatermarked', cls: 'text-pink-400' },
         audio: { div: 'pedTabAudio', btn: 'pedBtnAudio', cls: 'text-teal-400' },
         processed: { div: 'pedTabProcessed', btn: 'pedBtnProcessed', cls: 'text-purple-400' },
+        slideshow: { div: 'pedTabSlideshow', btn: 'pedBtnSlideshow', cls: 'text-sky-400' },
     };
     Object.entries(map).forEach(([k, cfg]) => {
         document.getElementById(cfg.div)?.classList.toggle('hidden', k !== tab);
         const btn = document.getElementById(cfg.btn);
         if (btn) {
-            btn.className = (k === tab)
+            const isHidden = btn.classList.contains('hidden');
+            btn.className = `${isHidden ? 'hidden ' : ''}` + ((k === tab)
                 ? `py-1.5 px-2 rounded-lg bg-slate-800 ${cfg.cls} shadow flex items-center justify-center space-x-1`
-                : 'py-1.5 px-2 rounded-lg text-slate-400 hover:text-white flex items-center justify-center space-x-1';
+                : 'py-1.5 px-2 rounded-lg text-slate-400 hover:text-white flex items-center justify-center space-x-1');
         }
     });
 }
@@ -1360,6 +1530,16 @@ async function submitPlayerCustomEdit(modeType) {
             audio_speed: parseFloat(document.getElementById('pedAudioSpeed')?.value || '1.0'),
             strip_metadata: document.getElementById('pedAudioStripMeta')?.checked ?? true,
         };
+    } else if (modeType === 'slideshow') {
+        payload = {
+            mode: 'slideshow',
+            slideshow_timing: document.getElementById('pedSlideTiming')?.value || 'fit_music',
+            slideshow_sec_per_slide: parseFloat(document.getElementById('pedSlideSec')?.value || '3.0'),
+            slideshow_resolution: document.getElementById('pedSlideRes')?.value || '1080x1920',
+            slideshow_transition: document.getElementById('pedSlideTrans')?.value || 'fade',
+            slideshow_include_music: document.getElementById('pedSlideMusic')?.checked ?? true,
+            slideshow_use_live: document.getElementById('pedSlideLive')?.checked ?? false,
+        };
     } else {
         payload = {
             mode: 'processed',
@@ -1374,7 +1554,9 @@ async function submitPlayerCustomEdit(modeType) {
     }
 
     if (prog) prog.classList.remove('hidden');
-    if (progTxt) progTxt.textContent = 'Đang xử lý FFmpeg bản chỉnh sửa để xem trước...';
+    if (progTxt) progTxt.textContent = modeType === 'slideshow'
+        ? 'Đang ghép ảnh & nhạc đầy đủ bằng FFmpeg để xem trước...'
+        : 'Đang xử lý FFmpeg bản chỉnh sửa để xem trước...';
 
     try {
         const res = await fetch(`/api/tasks/${currentPreviewTaskId}/render-custom`, {
@@ -1386,6 +1568,10 @@ async function submitPlayerCustomEdit(modeType) {
         if (res.ok && data.status === 'success') {
             if (Array.isArray(data.variants)) {
                 currentPreviewVariants = data.variants;
+            }
+            if (Array.isArray(data.photos)) {
+                currentPreviewPhotos = data.photos;
+                currentPreviewPhotoMeta = data;
             }
             loadVariantIntoPlayer(data.variant);
             showToast(`✅ Đã tạo & phát bản "${data.label}"! Bấm Tải hoặc quay lại tải bất kỳ lúc nào!`, 'success');
@@ -1415,6 +1601,7 @@ function closePlayerModal() {
         audio.removeAttribute('src');
         audio.load();
     }
+    document.getElementById('playerPhotosWrap')?.classList.add('hidden');
     modal?.classList.add('hidden');
 }
 

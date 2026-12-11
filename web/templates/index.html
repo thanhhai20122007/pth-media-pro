@@ -202,6 +202,14 @@
                                     <span>Lách Bản Quyền 9:16 (FFmpeg)</span>
                                 </span>
                             </label>
+
+                            <label class="cursor-pointer">
+                                <input type="radio" name="downloadMode" value="slideshow" class="peer sr-only" onchange="onDownloadModeChange('slideshow')">
+                                <span class="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center space-x-1.5 border border-slate-700 bg-slate-900/70 text-slate-300 peer-checked:bg-sky-500/20 peer-checked:text-sky-400 peer-checked:border-sky-500/40 transition" title="Tải trọn bộ ảnh gốc + dựng Video Slideshow kèm nhạc đầy đủ">
+                                    <i class="fa-solid fa-images"></i>
+                                    <span>TikTok Ảnh &amp; Nhạc</span>
+                                </span>
+                            </label>
                         </div>
 
                         <!-- Quality Selector + Batch & Playlist Actions -->
@@ -365,6 +373,43 @@
                                     </label>
                                 </div>
                             </div>
+
+                            <!-- 5. Tùy chỉnh TikTok Video Ảnh & Nhạc (Slideshow) -->
+                            <div id="inlineCfgSlideshow" class="hidden flex flex-wrap items-center justify-between gap-2.5">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <select id="inlineSlideTiming" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-sky-300 font-semibold text-xs" title="Cách khớp ảnh với bài nhạc">
+                                        <option value="fit_music" selected>Thời lượng: Đủ trọn bài nhạc</option>
+                                        <option value="per_slide_loop">Lặp ảnh theo giây để đủ nhạc</option>
+                                        <option value="per_slide_trim">Theo số giây/ảnh (ngắn gọn)</option>
+                                    </select>
+                                    <select id="inlineSlideSec" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white text-xs" title="Số giây mỗi ảnh (khi không dùng Tự chia đều)">
+                                        <option value="2.0">2 giây/ảnh</option>
+                                        <option value="3.0" selected>3 giây/ảnh</option>
+                                        <option value="4.0">4 giây/ảnh</option>
+                                        <option value="5.0">5 giây/ảnh</option>
+                                        <option value="6.0">6 giây/ảnh</option>
+                                    </select>
+                                    <select id="inlineSlideRes" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white text-xs">
+                                        <option value="1080x1920" selected>Dọc 9:16 (Nền Mờ TikTok)</option>
+                                        <option value="original">Giữ Tỉ Lệ Ảnh Gốc (Nét Chuẩn)</option>
+                                    </select>
+                                    <select id="inlineSlideTrans" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white text-xs">
+                                        <option value="fade" selected>Chuyển cảnh Mượt (Fade)</option>
+                                        <option value="cut">Chuyển nhanh (Cut)</option>
+                                    </select>
+                                    <label class="inline-flex items-center space-x-1 cursor-pointer text-slate-300 bg-slate-800/80 border border-slate-700 px-2 py-1 rounded-lg">
+                                        <input type="checkbox" id="inlineSlideMusic" checked class="w-3.5 h-3.5 rounded accent-sky-500">
+                                        <span>Kèm Nhạc Đầy Đủ</span>
+                                    </label>
+                                    <label class="inline-flex items-center space-x-1 cursor-pointer text-slate-300 bg-slate-800/80 border border-slate-700 px-2 py-1 rounded-lg" title="Dùng clip Live Photo động nếu bài TikTok có đính kèm">
+                                        <input type="checkbox" id="inlineSlideLive" class="w-3.5 h-3.5 rounded accent-cyan-400">
+                                        <span>Live Photo</span>
+                                    </label>
+                                </div>
+                                <span class="text-[11px] text-slate-400">
+                                    <i class="fa-solid fa-images text-sky-400 mr-1"></i>Tự lưu <b class="text-white">Ảnh gốc lẻ + File ZIP + MP3 + Video ghép nhạc</b>!
+                                </span>
+                            </div>
                         </div>
                     </div>
                 </form>
@@ -372,7 +417,7 @@
                 <!-- Supported Platforms Bar -->
                 <div class="flex flex-wrap items-center gap-3 pt-2 text-xs text-slate-400 border-t border-slate-700/50">
                     <span class="font-medium text-slate-500">Hỗ trợ mạnh mẽ:</span>
-                    <span class="flex items-center space-x-1"><i class="fa-brands fa-tiktok text-pink-400"></i><span>TikTok Không Logo</span></span>
+                    <span class="flex items-center space-x-1"><i class="fa-brands fa-tiktok text-pink-400"></i><span>TikTok Video &amp; Ảnh Slideshow</span></span>
                     <span class="flex items-center space-x-1"><i class="fa-brands fa-youtube text-red-500"></i><span>YouTube Shorts/Video</span></span>
                     <span class="flex items-center space-x-1"><i class="fa-brands fa-facebook text-blue-500"></i><span>Facebook Reels HD</span></span>
                     <span class="flex items-center space-x-1"><i class="fa-brands fa-instagram text-fuchsia-400"></i><span>Instagram</span></span>
@@ -640,6 +685,27 @@
                 <audio id="audioElement" controls class="w-full max-w-xl mx-auto"></audio>
             </div>
 
+            <!-- Thư Viện Ảnh Gốc (Cho bài TikTok Video Ảnh / Slideshow) -->
+            <div id="playerPhotosWrap" class="hidden bg-slate-950/90 border border-sky-500/30 rounded-xl p-3.5 space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
+                    <div class="text-xs font-bold text-sky-300 flex items-center space-x-1.5">
+                        <i class="fa-solid fa-images"></i>
+                        <span id="playerPhotosHeading">Bộ Ảnh Gốc Sắc Nét</span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2">
+                        <a id="playerPhotosZipBtn" href="#" download class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-bold flex items-center space-x-1.5 shadow transition">
+                            <i class="fa-solid fa-file-zipper"></i>
+                            <span>Tải Tất Cả Ảnh (ZIP)</span>
+                        </a>
+                        <a id="playerPhotosMp3Btn" href="#" download class="px-3 py-1.5 rounded-lg bg-teal-600/90 hover:bg-teal-500 text-white text-[11px] font-bold flex items-center space-x-1.5 shadow transition">
+                            <i class="fa-solid fa-music"></i>
+                            <span>Tải Nhạc MP3 Đầy Đủ</span>
+                        </a>
+                    </div>
+                </div>
+                <div id="playerPhotosGrid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5 max-h-[46vh] overflow-y-auto pr-1"></div>
+            </div>
+
             <!-- Thanh Tải Về Bản Đang Xem + Các Bản Phổ Biến -->
             <div class="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-2 pt-2 border-t border-slate-800">
                 <a id="playerDlCurrent" href="#" download class="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white text-xs font-extrabold flex items-center justify-center space-x-1.5 shadow-lg shadow-emerald-500/20 active:scale-95 transition">
@@ -667,6 +733,10 @@
                     <a id="playerDlAudio" href="#" download class="text-[11px] text-white bg-slate-800 hover:bg-teal-600 border border-slate-700 py-1.5 px-2.5 rounded-lg flex items-center space-x-1 font-semibold transition" title="Tách và tải file nhạc MP3">
                         <i class="fa-solid fa-music text-teal-400"></i>
                         <span>Tải MP3</span>
+                    </a>
+                    <a id="playerDlPhotosZip" href="#" download class="hidden text-[11px] text-white bg-sky-600/25 hover:bg-sky-600 border border-sky-500/40 py-1.5 px-2.5 rounded-lg flex items-center space-x-1 font-semibold transition" title="Tải toàn bộ ảnh gốc (.ZIP)">
+                        <i class="fa-solid fa-images text-sky-400"></i>
+                        <span>Trọn Bộ Ảnh (ZIP)</span>
                     </a>
                 </div>
 
@@ -696,8 +766,8 @@
                     </div>
                 </div>
 
-                <!-- 4 Tabs Tính Năng -->
-                <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800 font-semibold">
+                <!-- Tabs Tính Năng -->
+                <div id="playerEditorTabsGrid" class="grid grid-cols-2 sm:grid-cols-5 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800 font-semibold">
                     <button type="button" id="pedBtnClean" onclick="switchPlayerEditTab('clean')" class="py-1.5 px-2 rounded-lg bg-slate-800 text-emerald-400 shadow flex items-center justify-center space-x-1">
                         <i class="fa-solid fa-video"></i><span>Video Sạch / Nén</span>
                     </button>
@@ -709,6 +779,9 @@
                     </button>
                     <button type="button" id="pedBtnProcessed" onclick="switchPlayerEditTab('processed')" class="py-1.5 px-2 rounded-lg text-slate-400 hover:text-white flex items-center justify-center space-x-1">
                         <i class="fa-solid fa-wand-magic-sparkles"></i><span>Lách 9:16 FFmpeg</span>
+                    </button>
+                    <button type="button" id="pedBtnSlideshow" onclick="switchPlayerEditTab('slideshow')" class="hidden py-1.5 px-2 rounded-lg text-slate-400 hover:text-white flex items-center justify-center space-x-1">
+                        <i class="fa-solid fa-images"></i><span>Tùy Chỉnh Slideshow</span>
                     </button>
                 </div>
 
@@ -901,6 +974,61 @@
                     <div class="flex justify-end">
                         <button type="button" onclick="submitPlayerCustomEdit('processed')" class="px-4 py-2 rounded-xl bg-gradient-to-r from-purple-500 to-indigo-600 hover:from-purple-600 hover:to-indigo-700 text-white font-bold flex items-center space-x-1.5 shadow transition active:scale-95">
                             <i class="fa-solid fa-wand-magic-sparkles"></i><span>Render Lách 9:16 &amp; Xem Bản Đã Sửa</span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Tab 5: Tùy Chỉnh Video Ảnh Slideshow + Nhạc Đầy Đủ -->
+                <div id="pedTabSlideshow" class="hidden space-y-2.5">
+                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                        <div>
+                            <label class="text-slate-400 block mb-1">Chế độ thời lượng:</label>
+                            <select id="pedSlideTiming" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-sky-300 font-semibold">
+                                <option value="fit_music" selected>Đủ trọn bài nhạc (Chia đều ảnh)</option>
+                                <option value="per_slide_loop">Lặp ảnh theo giây để đủ nhạc</option>
+                                <option value="per_slide_trim">Theo số giây/ảnh (Không lặp)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Giây mỗi ảnh:</label>
+                            <select id="pedSlideSec" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
+                                <option value="2">2 giây / ảnh</option>
+                                <option value="3" selected>3 giây / ảnh</option>
+                                <option value="4">4 giây / ảnh</option>
+                                <option value="5">5 giây / ảnh</option>
+                                <option value="6">6 giây / ảnh</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Khung hình video:</label>
+                            <select id="pedSlideRes" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
+                                <option value="1080x1920" selected>Dọc 9:16 (Nền Mờ TikTok)</option>
+                                <option value="original">Giữ Tỉ Lệ Ảnh Gốc (Nét Chuẩn)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Chuyển cảnh:</label>
+                            <select id="pedSlideTrans" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
+                                <option value="fade" selected>Mờ Mượt (Fade)</option>
+                                <option value="cut">Chuyển Nhanh (Cut)</option>
+                            </select>
+                        </div>
+                        <div class="flex items-end pb-1">
+                            <label class="inline-flex items-center space-x-1.5 text-slate-300 cursor-pointer">
+                                <input type="checkbox" id="pedSlideMusic" checked class="w-4 h-4 accent-sky-500">
+                                <span>Kèm Nhạc Gốc 100%</span>
+                            </label>
+                        </div>
+                        <div id="pedSlideLiveWrap" class="hidden flex items-end pb-1">
+                            <label class="inline-flex items-center space-x-1.5 text-slate-300 cursor-pointer">
+                                <input type="checkbox" id="pedSlideLive" class="w-4 h-4 accent-cyan-400">
+                                <span>Dùng Live Photo động</span>
+                            </label>
+                        </div>
+                    </div>
+                    <div class="flex justify-end">
+                        <button type="button" onclick="submitPlayerCustomEdit('slideshow')" class="px-4 py-2 rounded-xl bg-gradient-to-r from-sky-500 to-cyan-600 hover:from-sky-600 hover:to-cyan-700 text-white font-bold flex items-center space-x-1.5 shadow transition active:scale-95">
+                            <i class="fa-solid fa-images"></i><span>Ghép Lại Video Ảnh + Nhạc &amp; Xem Ngay</span>
                         </button>
                     </div>
                 </div>

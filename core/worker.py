@@ -208,8 +208,8 @@ class TaskWorker:
                         )
                         current_path = out_mp3
 
-                # 3c. TẠO THÊM BẢN NÉN GỌN ZALO/TELE NẾU BẬT TỰ ĐỘNG NÉN Ở CHẾ ĐỘ VIDEO SẠCH
-                if format_type == "video" and bool(get_setting("auto_compress", False)) and current_path and os.path.exists(current_path):
+                # 3c. TẠO THÊM BẢN NÉN GỌN ZALO/TELE NẾU BẬT TỰ ĐỘNG NÉN Ở CHẾ ĐỘ VIDEO SẠCH / SLIDESHOW
+                if format_type in ("video", "slideshow") and bool(get_setting("auto_compress", False)) and current_path and os.path.exists(current_path):
                     try:
                         comp_path = os.path.join(PROCESSED_DIR, f"compressed_{task_id}.mp4")
                         comp_crf = int(get_setting("compress_crf", 26))

@@ -34,6 +34,7 @@ from core.bypass_engines import (
     download_facebook_cookie_free_waterfall,
     download_telegram_public_post,
     is_telegram_story_url,
+    download_tiktok_smart,
     try_cnv_fetch_universal,
     extract_facebook_media_urls_from_html,
     verify_media_file,
@@ -1164,6 +1165,19 @@ def download_video_smart(
                 )
             except Exception:
                 raise Exception(f"Không thể tải nội dung Telegram này: {str(tg_err)[:160]}")
+
+    # 3c. TIKTOK ĐA TẦNG (Hỗ trợ Video sạch HD/4K + Video Ảnh Slideshow + Nhạc đầy đủ + Ảnh gốc)
+    if platform == "tiktok":
+        try:
+            return download_tiktok_smart(
+                cleaned_url,
+                task_id=task_id,
+                format_type=format_type,
+                quality=quality,
+                progress_callback=progress_callback,
+            )
+        except Exception as tk_err:
+            print(f"[SmartDownloader] TikTokSmart Engine báo: {str(tk_err)[:140]}. Chuyển sang yt-dlp...")
 
     # 4. THREADS: Ưu tiên Engine chuyên dụng CDN + CnvFetch + yt-dlp
     if platform == "threads":
