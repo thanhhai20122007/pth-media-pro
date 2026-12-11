@@ -4,10 +4,28 @@ import time
 from typing import Dict, Any, Optional, Callable
 from core.config import (
     FFMPEG_EXE,
+    FFPROBE_EXE,
     PROCESSED_DIR,
     AUDIOS_DIR,
     LOGO_PATH,
+    CUSTOM_LOGO_PATH,
 )
+
+
+def _video_has_audio(input_path: str) -> bool:
+    """Kiểm tra tệp nguồn có luồng âm thanh hay không để FFmpeg không lỗi với clip im lặng"""
+    try:
+        out = subprocess.check_output(
+            [
+                FFPROBE_EXE, "-v", "error", "-select_streams", "a",
+                "-show_entries", "stream=codec_type", "-of", "csv=p=0", input_path,
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        ).decode(errors="ignore").strip()
+        return "audio" in out.lower()
+    except Exception:
+        return True
 
 
 def get_video_info(input_path: str) -> Dict[str, Any]:
@@ -46,75 +64,93 @@ def apply_anti_duplicate_filter(
     watermark_path: Optional[str] = None,
     watermark_position: str = "top_right",
     watermark_opacity: float = 0.85,
-    progress_callback: Optional[Callable[[float, str], None]] = None
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+    crop_mode: Optional[str] = None,
+    mirror: bool = False,
+    include_watermark: bool = False,
+    strip_metadata: bool = True,
 ) -> str:
     """
     Bộ xử lý FFmpeg chống quét trùng lặp / lách bản quyền:
-    - Chuẩn hóa khung hình dọc 1080x1920 (Nền mờ nghệ thuật hoặc Nền đen)
-    - Zoom nhẹ 2% và crop để đổi ma trận điểm ảnh
-    - Đổi nhẹ tốc độ 1.02x để đổi mã băm sóng âm & hình ảnh
-    - Xóa sạch toàn bộ thông tin siêu dữ liệu (Metadata) cũ
-    - Đóng dấu logo thương hiệu cá nhân nếu có
+    - Chuẩn hóa khung hình dọc 1080x1920 (Nền mờ, Viền đen hoặc Tràn viền) hoặc giữ tỉ lệ gốc
+    - Tùy chọn lật gương (Mirror), Zoom, đổi tốc độ PTS/atempo, xóa Metadata cũ
+    - Chỉ đóng dấu logo thương hiệu khi người dùng chủ động bật (tránh đóng đè ngoài ý muốn)
     """
     if not os.path.exists(input_path):
         raise FileNotFoundError(f"Không tìm thấy file nguồn: {input_path}")
 
-    # Tính toán PTS cho hình ảnh và atempo cho âm thanh
-    pts_factor = round(1.0 / speed_factor, 4)
-    atempo = round(speed_factor, 4)
+    spd = max(0.85, min(1.25, float(speed_factor or 1.0)))
+    zoom = max(1.0, min(1.25, float(zoom_factor or 1.0)))
+    pts_factor = round(1.0 / spd, 4)
+    atempo = round(spd, 4)
 
-    # Vị trí logo overlay
     wm_positions = {
         "top_right": "W-w-30:30",
         "top_left": "30:30",
         "bottom_right": "W-w-30:H-h-30",
         "bottom_left": "30:H-h-30",
+        "center": "(W-w)/2:(H-h)/2",
     }
     wm_pos_str = wm_positions.get(watermark_position, "W-w-30:30")
 
-    has_watermark = watermark_path and os.path.exists(watermark_path)
-    if not has_watermark and os.path.exists(LOGO_PATH):
-        watermark_path = LOGO_PATH
-        has_watermark = True
+    has_watermark = bool(watermark_path and os.path.exists(watermark_path))
+    if not has_watermark and include_watermark:
+        cand_logo = CUSTOM_LOGO_PATH if os.path.exists(CUSTOM_LOGO_PATH) else LOGO_PATH
+        if os.path.exists(cand_logo):
+            watermark_path = cand_logo
+            has_watermark = True
+
+    effective_crop = crop_mode or ("blur" if blur_background else "black")
+    mirror_expr = ",hflip" if mirror else ""
 
     if target_resolution == "1080x1920":
-        if blur_background:
-            # Hiệu ứng nền mờ (Blurred Background) chuyên nghiệp cho video ngang/vuông thành 9:16
+        zw = int(round(1080 * zoom))
+        zh = int(round(1920 * zoom))
+        zw += zw % 2
+        zh += zh % 2
+        if effective_crop == "fill":
+            filter_complex = (
+                f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,"
+                f"crop=1080:1920{mirror_expr},"
+                f"scale={zw}:{zh},crop=1080:1920,setpts={pts_factor}*PTS[v_out]"
+            )
+        elif effective_crop == "blur":
             filter_complex = (
                 f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5[bg];"
                 f"[0:v]scale=1080:1920:force_original_aspect_ratio=decrease[fg];"
-                f"[bg][fg]overlay=(W-w)/2:(H-h)/2[merged];"
-                f"[merged]scale=1102:1958,crop=1080:1920,setpts={pts_factor}*PTS[v_out]"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2{mirror_expr},"
+                f"scale={zw}:{zh},crop=1080:1920,setpts={pts_factor}*PTS[v_out]"
             )
         else:
-            # Viền đen cân đối
             filter_complex = (
                 f"[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,"
-                f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black,"
-                f"scale=1102:1958,crop=1080:1920,setpts={pts_factor}*PTS[v_out]"
+                f"pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black{mirror_expr},"
+                f"scale={zw}:{zh},crop=1080:1920,setpts={pts_factor}*PTS[v_out]"
             )
     else:
-        # Giữ nguyên tỉ lệ gốc, chỉ zoom nhẹ 2%
-        filter_complex = (
-            f"[0:v]scale=iw*{zoom_factor}:ih*{zoom_factor},"
-            f"crop=iw/{zoom_factor}:ih/{zoom_factor},"
-            f"setpts={pts_factor}*PTS[v_out]"
-        )
+        if zoom > 1.001:
+            filter_complex = (
+                f"[0:v]scale=trunc(iw*{zoom}/2)*2:trunc(ih*{zoom}/2)*2,"
+                f"crop=trunc(iw/{zoom}/2)*2:trunc(ih/{zoom}/2)*2{mirror_expr},"
+                f"setpts={pts_factor}*PTS[v_out]"
+            )
+        else:
+            filter_complex = (
+                f"[0:v]scale=trunc(iw/2)*2:trunc(ih/2)*2{mirror_expr},"
+                f"setpts={pts_factor}*PTS[v_out]"
+            )
 
-    # Thêm chèn watermark nếu có
+    has_audio = _video_has_audio(input_path)
+    meta_args = ["-map_metadata", "-1"] if strip_metadata else []
+
     if has_watermark:
         cmd = [
             FFMPEG_EXE, "-y",
             "-i", input_path,
             "-i", watermark_path,
             "-filter_complex",
-            f"{filter_complex};[1:v]scale=180:-1,format=rgba,colorchannelmixer=aa={watermark_opacity}[wm];[v_out][wm]overlay={wm_pos_str}",
-            "-af", f"atempo={atempo},equalizer=f=1000:t=q:w=1:g=0.3",
-            "-map_metadata", "-1",
-            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "0", "-crf", "22",
-            "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart",
-            output_path
+            f"{filter_complex};[1:v]scale=180:-1,format=rgba,colorchannelmixer=aa={watermark_opacity}[wm];[v_out][wm]overlay={wm_pos_str}[v_fin]",
+            "-map", "[v_fin]",
         ]
     else:
         cmd = [
@@ -122,14 +158,21 @@ def apply_anti_duplicate_filter(
             "-i", input_path,
             "-filter_complex", filter_complex,
             "-map", "[v_out]",
-            "-map", "0:a?",
-            "-af", f"atempo={atempo},equalizer=f=1000:t=q:w=1:g=0.3",
-            "-map_metadata", "-1",
-            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "0", "-crf", "22",
-            "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart",
-            output_path
         ]
+
+    if has_audio:
+        cmd.extend(["-map", "0:a?"])
+        if abs(atempo - 1.0) > 0.002:
+            cmd.extend(["-af", f"atempo={atempo},equalizer=f=1000:t=q:w=1:g=0.3"])
+        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+
+    cmd.extend([
+        *meta_args,
+        "-c:v", "libx264", "-preset", "ultrafast", "-threads", "0", "-crf", "22",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        output_path,
+    ])
 
     if progress_callback:
         progress_callback(10.0, "Đang khởi tạo FFmpeg...")
@@ -151,22 +194,46 @@ def apply_anti_duplicate_filter(
     return output_path
 
 
-def extract_audio_mp3(input_path: str, output_path: Optional[str] = None) -> str:
-    """Tách âm thanh từ video sang định dạng MP3 320kbps chất lượng cao nhất"""
+def extract_audio_mp3(
+    input_path: str,
+    output_path: Optional[str] = None,
+    bitrate: str = "320k",
+    speed_factor: float = 1.0,
+    strip_metadata: bool = True,
+) -> str:
+    """Tách âm thanh từ video sang định dạng MP3 chất lượng tùy chỉnh (320k/192k/128k)"""
     if not output_path:
         base = os.path.splitext(os.path.basename(input_path))[0]
         output_path = os.path.join(AUDIOS_DIR, f"{base}.mp3")
 
-    cmd = [
-        FFMPEG_EXE, "-y",
-        "-i", input_path,
-        "-vn",
-        "-c:a", "libmp3lame",
-        "-b:a", "320k",
-        "-map_metadata", "-1",
-        output_path
-    ]
-    subprocess.run(cmd, capture_output=True, check=True)
+    br = bitrate if bitrate in ("320k", "192k", "128k") else "320k"
+    spd = max(0.85, min(1.25, float(speed_factor or 1.0)))
+
+    cmd = [FFMPEG_EXE, "-y", "-i", input_path, "-vn"]
+    if abs(spd - 1.0) > 0.005:
+        cmd.extend(["-af", f"atempo={round(spd, 4)}"])
+    cmd.extend(["-c:a", "libmp3lame", "-b:a", br])
+    if strip_metadata:
+        cmd.extend(["-map_metadata", "-1"])
+    cmd.append(output_path)
+
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise Exception(f"FFmpeg lỗi tách MP3: {proc.stderr[-250:] if proc.stderr else ''}")
+    return output_path
+
+
+def remux_clean_video(input_path: str, output_path: str, strip_metadata: bool = True) -> str:
+    """Xuất bản video sạch gốc đã xóa metadata/tags nhanh chóng không làm giảm nét"""
+    if not os.path.exists(input_path):
+        raise FileNotFoundError(f"Không tìm thấy file nguồn: {input_path}")
+    cmd = [FFMPEG_EXE, "-y", "-i", input_path, "-c", "copy"]
+    if strip_metadata:
+        cmd.extend(["-map_metadata", "-1"])
+    cmd.extend(["-movflags", "+faststart", output_path])
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise Exception(f"FFmpeg lỗi xuất video sạch: {proc.stderr[-200:] if proc.stderr else ''}")
     return output_path
 
 
@@ -277,7 +344,12 @@ def apply_custom_watermark(
     cmd = [FFMPEG_EXE, "-y"]
 
     if watermark_type == "image":
-        logo_file = watermark_image_path if (watermark_image_path and os.path.exists(watermark_image_path)) else LOGO_PATH
+        if watermark_image_path and os.path.exists(watermark_image_path):
+            logo_file = watermark_image_path
+        elif os.path.exists(CUSTOM_LOGO_PATH):
+            logo_file = CUSTOM_LOGO_PATH
+        else:
+            logo_file = LOGO_PATH
         if not os.path.exists(logo_file):
             watermark_type = "text"
 

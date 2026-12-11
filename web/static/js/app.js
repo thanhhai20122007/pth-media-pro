@@ -239,47 +239,155 @@ async function loadStats() {
     }
 }
 
+let globalSettingsCache = {};
+let wmLogoImageObj = null;
+
+async function loadLogoInfo() {
+    try {
+        const res = await fetch('/api/watermark/logo-info');
+        if (!res.ok) return;
+        const info = await res.json();
+        const nameEl = document.getElementById('wmLogoFilenameText');
+        const thumbEl = document.getElementById('wmLogoThumbImg');
+        const resetBtn = document.getElementById('btnResetCustomLogo');
+        if (nameEl) nameEl.textContent = info.filename || 'assets/logo.png';
+        if (resetBtn) resetBtn.classList.toggle('hidden', !info.has_custom);
+        if (info.preview_url) {
+            if (thumbEl) {
+                thumbEl.src = info.preview_url;
+                thumbEl.style.display = '';
+            }
+            const img = new Image();
+            img.onload = () => {
+                wmLogoImageObj = img;
+                renderWmPreviewCanvas();
+            };
+            img.src = info.preview_url;
+        }
+    } catch (_) {}
+}
+
+async function uploadCustomLogoFile(input) {
+    const f = input?.files?.[0];
+    if (!f) return;
+    if (f.size > 10 * 1024 * 1024) {
+        showToast('Ảnh logo tối đa 10MB!', 'warning');
+        return;
+    }
+    const fd = new FormData();
+    fd.append('file', f);
+    showToast('Đang tải lên logo thương hiệu...', 'info');
+    try {
+        const res = await fetch('/api/watermark/upload-logo', { method: 'POST', body: fd });
+        const data = await res.json();
+        if (res.ok) {
+            showToast('✅ Đã lưu logo thương hiệu riêng của bạn!', 'success');
+            await loadLogoInfo();
+            const pedType = document.getElementById('pedWmType');
+            if (pedType) pedType.value = 'image';
+            const inType = document.getElementById('inlineWmType');
+            if (inType) inType.value = 'image';
+        } else {
+            showToast(data.detail || 'Lỗi khi tải logo', 'error');
+        }
+    } catch (e) {
+        showToast('Lỗi kết nối khi tải logo', 'error');
+    } finally {
+        if (input) input.value = '';
+    }
+}
+
+async function deleteCustomLogoFile() {
+    try {
+        const res = await fetch('/api/watermark/logo', { method: 'DELETE' });
+        if (res.ok) {
+            showToast('Đã khôi phục logo mặc định', 'info');
+            await loadLogoInfo();
+        }
+    } catch (_) {}
+}
+
+function syncControlsFromSettings(settings) {
+    if (!settings) return;
+    globalSettingsCache = settings;
+
+    const setVal = (id, val) => {
+        const el = document.getElementById(id);
+        if (el && val !== undefined && val !== null) el.value = String(val);
+    };
+    const setChk = (id, val) => {
+        const el = document.getElementById(id);
+        if (el && val !== undefined && val !== null) el.checked = Boolean(val);
+    };
+
+    setChk('clipboardToggle', settings.auto_clipboard);
+    setChk('settingAntiDup', settings.anti_duplicate);
+    setChk('settingAutoWatermark', settings.auto_watermark);
+    setChk('settingBlurBg', settings.blur_background);
+    setVal('settingHashtags', settings.custom_hashtags);
+    setVal('settingMaxWorkers', settings.max_concurrent_downloads);
+
+    // Sync inline 4-mode customizer
+    setChk('inlineStripMeta', settings.strip_metadata !== undefined ? settings.strip_metadata : true);
+    setChk('inlineAutoCompress', settings.auto_compress);
+    setVal('inlineCompressCrf', settings.compress_crf || 26);
+
+    setVal('inlineWmType', settings.watermark_type || 'text');
+    setVal('inlineWmText', settings.watermark_text || '@PTH_Media');
+    setVal('inlineWmPos', settings.watermark_position || 'bottom_right');
+    setVal('inlineWmOpacity', settings.watermark_opacity !== undefined ? String(Number(settings.watermark_opacity).toFixed(2).replace(/\.00$/, '.0').replace(/0$/, '')) : '0.85');
+    // Match closest select option for inlineWmOpacity
+    const opSel = document.getElementById('inlineWmOpacity');
+    if (opSel && settings.watermark_opacity !== undefined) {
+        const opv = parseFloat(settings.watermark_opacity);
+        opSel.value = opv >= 0.95 ? '1.0' : (opv >= 0.75 ? '0.85' : (opv >= 0.55 ? '0.65' : '0.40'));
+    }
+
+    setVal('inlineAudioBitrate', settings.audio_bitrate || '320k');
+    if (settings.audio_speed !== undefined) {
+        const aSpd = parseFloat(settings.audio_speed);
+        setVal('inlineAudioSpeed', Math.abs(aSpd - 1.0) < 0.005 ? '1.0' : String(aSpd));
+    }
+
+    setVal('inlineReupRes', settings.target_resolution || '1080x1920');
+    setVal('inlineReupCrop', settings.reup_crop_mode || 'blur');
+    if (settings.speed_factor !== undefined) {
+        const sf = Number(settings.speed_factor).toFixed(2);
+        setVal('inlineReupSpeed', ['1.00', '1.02', '1.04', '1.06'].includes(sf) ? sf : '1.02');
+    }
+    if (settings.zoom_factor !== undefined) {
+        const zf = Number(settings.zoom_factor).toFixed(2);
+        setVal('inlineReupZoom', ['1.00', '1.02', '1.04'].includes(zf) ? zf : '1.02');
+    }
+    setChk('inlineReupMirror', settings.reup_mirror);
+    setChk('inlineReupWm', settings.reup_include_watermark);
+
+    // Sync watermarkModal controls
+    setVal('wmTextInput', settings.watermark_text || '@PTH_Media');
+    setVal('wmFontSize', settings.watermark_font_size || 36);
+    setVal('wmFontColor', settings.watermark_font_color || 'white');
+    setVal('wmScaleFactor', settings.watermark_scale !== undefined ? Number(settings.watermark_scale).toFixed(2) : '0.20');
+    if (settings.watermark_opacity !== undefined) {
+        const pct = Math.round(parseFloat(settings.watermark_opacity) * 100);
+        setVal('wmOpacitySlider', pct);
+        const lbl = document.getElementById('wmOpacityLabel');
+        if (lbl) lbl.textContent = `${pct}%`;
+    }
+    if (settings.watermark_position) {
+        const r = document.querySelector(`input[name="wmPosition"][value="${settings.watermark_position}"]`);
+        if (r) r.checked = true;
+    }
+}
+
 async function loadSettings() {
     try {
         const res = await fetch('/api/settings');
         const settings = await res.json();
-        const cbToggle = document.getElementById('clipboardToggle');
-        if (cbToggle && settings.auto_clipboard !== undefined) {
-            cbToggle.checked = settings.auto_clipboard;
-        }
-        const settingAntiDup = document.getElementById('settingAntiDup');
-        if (settingAntiDup && settings.anti_duplicate !== undefined) {
-            settingAntiDup.checked = settings.anti_duplicate;
-        }
-        const settingAutoWm = document.getElementById('settingAutoWatermark');
-        if (settingAutoWm && settings.auto_watermark !== undefined) {
-            settingAutoWm.checked = settings.auto_watermark;
-        }
-        if (settings.watermark_text) {
-            const inWm = document.getElementById('inlineWmText');
-            if (inWm) inWm.value = settings.watermark_text;
-            const wmIn = document.getElementById('wmText');
-            if (wmIn) wmIn.value = settings.watermark_text;
-        }
-        if (settings.watermark_position) {
-            const inPos = document.getElementById('inlineWmPos');
-            if (inPos) inPos.value = settings.watermark_position;
-            const wmPos = document.getElementById('wmPosition');
-            if (wmPos) wmPos.value = settings.watermark_position;
-        }
-        const settingBlurBg = document.getElementById('settingBlurBg');
-        if (settingBlurBg && settings.blur_background !== undefined) {
-            settingBlurBg.checked = settings.blur_background;
-        }
-        const settingHashtags = document.getElementById('settingHashtags');
-        if (settingHashtags && settings.custom_hashtags) {
-            settingHashtags.value = settings.custom_hashtags;
-        }
-        const settingMaxWorkers = document.getElementById('settingMaxWorkers');
-        if (settingMaxWorkers && settings.max_concurrent_downloads !== undefined) {
-            settingMaxWorkers.value = settings.max_concurrent_downloads;
-        }
+        syncControlsFromSettings(settings);
+        const curMode = document.querySelector('input[name="downloadMode"]:checked')?.value || 'video';
+        onDownloadModeChange(curMode);
         await loadCookieStatus();
+        loadLogoInfo();
     } catch (err) {
         console.error('Lỗi nạp cài đặt:', err);
     }
@@ -394,14 +502,117 @@ async function saveSettings() {
     }
 }
 
-function toggleWatermarkInlineBar(show) {
-    const bar = document.getElementById('inlineWatermarkBar');
+let modeCustomizerExpanded = true;
+
+function onDownloadModeChange(mode) {
+    const bar = document.getElementById('modeCustomizerBar');
+    const titleEl = document.getElementById('modeCustomizerTitle');
+    const iconEl = document.getElementById('modeCustomizerIcon');
+    const panels = {
+        video: {
+            id: 'inlineCfgVideo',
+            title: 'Tùy chỉnh: Video Sạch (Không Logo)',
+            border: 'border-emerald-500/35',
+            text: 'text-emerald-400',
+            icon: 'fa-solid fa-video text-emerald-400',
+        },
+        watermarked: {
+            id: 'inlineCfgWatermarked',
+            title: 'Tùy chỉnh: Đóng Dấu Bản Quyền (Chữ / Logo PNG)',
+            border: 'border-pink-500/35',
+            text: 'text-pink-400',
+            icon: 'fa-solid fa-stamp text-pink-400',
+        },
+        audio: {
+            id: 'inlineCfgAudio',
+            title: 'Tùy chỉnh: Tách Nhạc MP3 320k',
+            border: 'border-teal-500/35',
+            text: 'text-teal-400',
+            icon: 'fa-solid fa-music text-teal-400',
+        },
+        processed: {
+            id: 'inlineCfgProcessed',
+            title: 'Tùy chỉnh: Lách Bản Quyền 9:16 (FFmpeg)',
+            border: 'border-purple-500/35',
+            text: 'text-purple-400',
+            icon: 'fa-solid fa-wand-magic-sparkles text-purple-400',
+        },
+    };
+    const cfg = panels[mode] || panels.video;
+
+    Object.values(panels).forEach(p => {
+        document.getElementById(p.id)?.classList.toggle('hidden', p.id !== cfg.id);
+    });
     if (bar) {
-        if (show) {
-            bar.classList.remove('hidden');
-        } else {
-            bar.classList.add('hidden');
+        bar.className = `p-3 rounded-xl bg-slate-900/90 border ${cfg.border} space-y-2.5 text-xs transition-all`;
+    }
+    if (titleEl) {
+        titleEl.textContent = cfg.title;
+        titleEl.className = `font-bold ${cfg.text}`;
+    }
+    if (iconEl) {
+        iconEl.className = cfg.icon;
+    }
+    if (!modeCustomizerExpanded) {
+        toggleModeCustomizerBody(true);
+    }
+}
+
+function toggleModeCustomizerBody(forceOpen = null) {
+    const body = document.getElementById('modeCustomizerBody');
+    const btn = document.getElementById('btnToggleModeCustomizer');
+    if (!body) return;
+    modeCustomizerExpanded = (forceOpen !== null) ? forceOpen : body.classList.contains('hidden');
+    body.classList.toggle('hidden', !modeCustomizerExpanded);
+    if (btn) {
+        btn.innerHTML = modeCustomizerExpanded
+            ? '<i class="fa-solid fa-chevron-up"></i>'
+            : '<i class="fa-solid fa-chevron-down"></i>';
+    }
+}
+
+function toggleWatermarkInlineBar(show) {
+    if (show) onDownloadModeChange('watermarked');
+}
+
+function collectInlineSettingsPayload(mode) {
+    return {
+        download_mode: mode || (document.querySelector('input[name="downloadMode"]:checked')?.value || 'video'),
+        strip_metadata: document.getElementById('inlineStripMeta')?.checked ?? true,
+        auto_compress: document.getElementById('inlineAutoCompress')?.checked ?? false,
+        compress_crf: parseInt(document.getElementById('inlineCompressCrf')?.value || '26', 10),
+        watermark_type: document.getElementById('inlineWmType')?.value || 'text',
+        watermark_text: document.getElementById('inlineWmText')?.value.trim() || '@PTH_Media',
+        watermark_position: document.getElementById('inlineWmPos')?.value || 'bottom_right',
+        watermark_opacity: parseFloat(document.getElementById('inlineWmOpacity')?.value || '0.85'),
+        audio_bitrate: document.getElementById('inlineAudioBitrate')?.value || '320k',
+        audio_speed: parseFloat(document.getElementById('inlineAudioSpeed')?.value || '1.0'),
+        target_resolution: document.getElementById('inlineReupRes')?.value || '1080x1920',
+        reup_crop_mode: document.getElementById('inlineReupCrop')?.value || 'blur',
+        blur_background: (document.getElementById('inlineReupCrop')?.value || 'blur') === 'blur',
+        speed_factor: parseFloat(document.getElementById('inlineReupSpeed')?.value || '1.02'),
+        zoom_factor: parseFloat(document.getElementById('inlineReupZoom')?.value || '1.02'),
+        reup_mirror: document.getElementById('inlineReupMirror')?.checked ?? false,
+        reup_include_watermark: document.getElementById('inlineReupWm')?.checked ?? false,
+    };
+}
+
+async function saveInlineModePreset(silent = false) {
+    const mode = document.querySelector('input[name="downloadMode"]:checked')?.value || 'video';
+    const payload = collectInlineSettingsPayload(mode);
+    try {
+        const res = await fetch('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        const data = await res.json();
+        if (res.ok && data.settings) {
+            globalSettingsCache = data.settings;
+            if (!silent) showToast('✅ Đã lưu tùy chỉnh cho chế độ đang chọn!', 'success');
         }
+    } catch (_) {
+        if (!silent) showToast('Không thể lưu cấu hình', 'error');
     }
 }
 
@@ -433,6 +644,7 @@ function renderTasks() {
         const isDone = ['DONE', 'READY'].includes(task.status);
         const isProcessing = ['DOWNLOADING', 'PROCESSING'].includes(task.status);
         const isFailed = task.status === 'FAILED';
+        const isAudioOnly = Boolean(task.audio_only) || (String(task.final_path || '').toLowerCase().endsWith('.mp3') && String(task.raw_path || '').toLowerCase().endsWith('.mp3'));
 
         // Icon nền tảng
         let platformIcon = '<i class="fa-solid fa-globe text-slate-400"></i>';
@@ -441,6 +653,7 @@ function renderTasks() {
         else if (task.platform === 'facebook') platformIcon = '<i class="fa-brands fa-facebook text-blue-500"></i>';
         else if (task.platform === 'instagram') platformIcon = '<i class="fa-brands fa-instagram text-fuchsia-400"></i>';
         else if (task.platform === 'threads') platformIcon = '<i class="fa-brands fa-threads text-white"></i>';
+        else if (task.platform === 'telegram') platformIcon = '<i class="fa-brands fa-telegram text-sky-400"></i>';
         else if (task.platform === 'twitter') platformIcon = '<i class="fa-brands fa-x-twitter text-slate-200"></i>';
         else if (task.platform === 'douyin') platformIcon = '<i class="fa-solid fa-play text-orange-400"></i>';
 
@@ -449,7 +662,7 @@ function renderTasks() {
         if (task.status === 'DONE') {
             statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">HOÀN TẤT</span>`;
         } else if (task.status === 'READY') {
-            statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-purple-500/20 text-purple-400 border border-purple-500/30">ĐÃ LÁCH BẢN QUYỀN</span>`;
+            statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-purple-500/20 text-purple-400 border border-purple-500/30">ĐÃ CHỈNH SỬA</span>`;
         } else if (task.status === 'DOWNLOADING') {
             statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30 animate-pulse">ĐANG TẢI</span>`;
         } else if (task.status === 'PROCESSING') {
@@ -463,6 +676,19 @@ function renderTasks() {
         const thumb = task.thumbnail || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=200&auto=format&fit=crop&q=60';
         const finalFile = task.final_path || task.raw_path || '';
         const titleText = task.title || task.url;
+        const variants = Array.isArray(task.available_variants) ? task.available_variants : [];
+        const hasWatermarked = variants.some(v => v.key === 'watermarked');
+
+        const variantChipsHtml = isDone && variants.length > 0 ? `
+            <div class="flex flex-wrap items-center gap-1 pt-1">
+                ${variants.map(v => `
+                    <button type="button" onclick="openPlayerEditor(${task.id}, '${v.key}', false)" class="px-2 py-0.5 rounded-md bg-slate-800/90 hover:bg-indigo-600/30 text-[10px] font-semibold text-emerald-300 border border-emerald-500/25 flex items-center space-x-1 transition" title="Nhấn để xem trước bản ${v.label}">
+                        <i class="fa-solid ${v.media_type === 'audio' ? 'fa-music text-teal-400' : 'fa-circle-play text-emerald-400'}"></i>
+                        <span>${v.label} (${formatBytes(v.file_size)})</span>
+                    </button>
+                `).join('')}
+            </div>
+        ` : '';
 
         return `
             <div class="bg-slate-900/90 hover:bg-slate-900 border border-slate-700/80 rounded-2xl p-3.5 sm:p-4 transition flex flex-col gap-3 group shadow-md">
@@ -471,8 +697,8 @@ function renderTasks() {
                     <div class="relative w-16 h-16 sm:w-20 sm:h-20 rounded-xl overflow-hidden bg-slate-950 flex-shrink-0 border border-slate-800">
                         <img src="${thumb}" alt="thumb" class="w-full h-full object-cover" onerror="this.src='https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=200&auto=format&fit=crop&q=60'">
                         ${isDone && finalFile ? `
-                            <button onclick="playVideo(${task.id}, '${encodeURIComponent(finalFile)}', '${encodeURIComponent(titleText)}')" class="absolute inset-0 bg-black/40 hover:bg-black/60 flex items-center justify-center text-white text-lg transition opacity-90 sm:opacity-0 sm:group-hover:opacity-100">
-                                <i class="fa-solid fa-play"></i>
+                            <button onclick="openPlayerEditor(${task.id})" class="absolute inset-0 bg-black/40 hover:bg-black/60 flex items-center justify-center text-white text-lg transition opacity-90 sm:opacity-0 sm:group-hover:opacity-100" title="Xem &amp; Chỉnh sửa">
+                                <i class="fa-solid ${isAudioOnly ? 'fa-headphones' : 'fa-play'}"></i>
                             </button>
                         ` : ''}
                     </div>
@@ -502,6 +728,7 @@ function renderTasks() {
                                 ${task.duration ? `<span><i class="fa-regular fa-clock text-slate-500 mr-1"></i>${Math.round(task.duration)}s</span>` : ''}
                                 <span class="text-slate-500">${task.created_at || ''}</span>
                             </div>
+                            ${variantChipsHtml}
                         `}
 
                         ${isFailed && task.error_log ? `
@@ -510,49 +737,72 @@ function renderTasks() {
                     </div>
                 </div>
 
-                <!-- Bottom Row: 4 Nút Tải Rõ Ràng Cho Điện Thoại & Máy Tính -->
+                <!-- Bottom Row: Các Nút Xem Trước, Chỉnh Sửa & Tải Từng Phiên Bản -->
                 ${isDone && finalFile ? `
                     <div class="pt-2.5 border-t border-slate-800/80 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
-                        <!-- 4 Nút Tải Trực Tiếp Chuẩn Mobile -->
-                        <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 flex-1">
-                            <a href="/api/download/${task.id}?type=clean" download class="py-2 px-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 hover:text-emerald-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-emerald-500/30 text-center active:scale-95" title="Tải video sạch gốc không logo">
-                                <i class="fa-solid fa-video"></i>
-                                <span>Video Sạch</span>
-                            </a>
+                        ${isAudioOnly ? `
+                            <div class="flex flex-wrap gap-1.5 flex-1">
+                                <button onclick="openPlayerEditor(${task.id}, 'audio', true)" class="py-2 px-3 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-300 text-xs font-bold transition flex items-center space-x-1.5 border border-teal-500/30 active:scale-95">
+                                    <i class="fa-solid fa-headphones"></i>
+                                    <span>Nghe Thử &amp; Tùy Chỉnh MP3</span>
+                                </button>
+                                <a href="/api/download/${task.id}?type=audio" download class="py-2 px-3 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-bold transition flex items-center space-x-1.5 border border-cyan-500/30 active:scale-95">
+                                    <i class="fa-solid fa-cloud-arrow-down"></i>
+                                    <span>Tải MP3 Về Máy</span>
+                                </a>
+                            </div>
+                        ` : `
+                            <div class="grid grid-cols-2 sm:grid-cols-5 gap-1.5 flex-1">
+                                <a href="/api/download/${task.id}?type=clean" download class="py-2 px-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 hover:text-emerald-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-emerald-500/30 text-center active:scale-95" title="Tải video sạch gốc không logo">
+                                    <i class="fa-solid fa-video"></i>
+                                    <span>Video Sạch</span>
+                                </a>
 
-                            <a href="/api/download/${task.id}?type=processed" download class="py-2 px-2 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-400 hover:text-purple-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-purple-500/30 text-center active:scale-95" title="Tải video 9:16 đã lách bản quyền">
-                                <i class="fa-solid fa-wand-magic-sparkles"></i>
-                                <span>Lách 9:16</span>
-                            </a>
+                                <a href="/api/download/${task.id}?type=processed" download class="py-2 px-2 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-400 hover:text-purple-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-purple-500/30 text-center active:scale-95" title="Tải video 9:16 đã lách bản quyền">
+                                    <i class="fa-solid fa-wand-magic-sparkles"></i>
+                                    <span>Lách 9:16</span>
+                                </a>
 
-                            <a href="/api/download/${task.id}?type=compressed" download class="py-2 px-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-400 hover:text-amber-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-amber-500/30 text-center active:scale-95" title="Nén siêu nhẹ giảm 60-70% dung lượng gửi Zalo/Telegram">
-                                <i class="fa-solid fa-file-zipper"></i>
-                                <span>Nén Gọn</span>
-                            </a>
+                                ${hasWatermarked ? `
+                                    <a href="/api/download/${task.id}?type=watermarked" download class="py-2 px-2 rounded-lg bg-pink-500/20 hover:bg-pink-500/30 text-pink-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-pink-500/35 text-center active:scale-95" title="Tải bản đã đóng dấu thương hiệu">
+                                        <i class="fa-solid fa-stamp"></i>
+                                        <span>Bản Đóng Dấu</span>
+                                    </a>
+                                ` : `
+                                    <button onclick="openWatermarkModal(${task.id})" class="py-2 px-2 rounded-lg bg-pink-500/15 hover:bg-pink-500/25 text-pink-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-pink-500/30 text-center active:scale-95" title="Đóng dấu &amp; xem trước">
+                                        <i class="fa-solid fa-stamp"></i>
+                                        <span>Đóng Dấu</span>
+                                    </button>
+                                `}
 
-                            <a href="/api/download/${task.id}?type=audio" download class="py-2 px-2 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-400 hover:text-cyan-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-cyan-500/30 text-center active:scale-95" title="Tách và tải âm thanh MP3 320k">
-                                <i class="fa-solid fa-music"></i>
-                                <span>Tải MP3</span>
-                            </a>
-                        </div>
+                                <a href="/api/download/${task.id}?type=compressed" download class="py-2 px-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-400 hover:text-amber-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-amber-500/30 text-center active:scale-95" title="Nén siêu nhẹ giảm 60-70% dung lượng gửi Zalo/Telegram">
+                                    <i class="fa-solid fa-file-zipper"></i>
+                                    <span>Nén Gọn</span>
+                                </a>
 
-                        <!-- Các công cụ: AI Studio, Highlights, Xem thử, mở thư mục, xóa -->
+                                <a href="/api/download/${task.id}?type=audio" download class="py-2 px-2 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-400 hover:text-cyan-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-cyan-500/30 text-center active:scale-95" title="Tách và tải âm thanh MP3">
+                                    <i class="fa-solid fa-music"></i>
+                                    <span>Tải MP3</span>
+                                </a>
+                            </div>
+                        `}
+
+                        <!-- Các công cụ: Xem & Chỉnh Sửa, AI Studio, Highlights, mở thư mục, xóa -->
                         <div class="flex items-center justify-end space-x-1.5 pt-1 sm:pt-0">
-                            <button onclick="openAiStudio(${task.id})" class="px-2.5 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-400 hover:text-purple-300 text-[11px] sm:text-xs font-bold transition flex items-center space-x-1 border border-purple-500/30 active:scale-95" title="Tạo phụ đề CapCut & Lồng tiếng AI">
-                                <i class="fa-solid fa-wand-magic-sparkles"></i>
-                                <span class="hidden sm:inline">AI Studio</span>
+                            <button onclick="openPlayerEditor(${task.id}, null, true)" class="px-2.5 py-1.5 rounded-lg bg-indigo-500/25 hover:bg-indigo-500/40 text-indigo-300 hover:text-white text-[11px] sm:text-xs font-bold transition flex items-center space-x-1 border border-indigo-400/40 active:scale-95" title="Mở trình Xem Trước Các Bản Đã Chỉnh Sửa &amp; Tùy Chỉnh 4 Tính Năng">
+                                <i class="fa-solid fa-sliders"></i>
+                                <span>Xem &amp; Chỉnh Sửa</span>
                             </button>
-                            <button onclick="openHighlightsModal(${task.id})" class="px-2.5 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-400 hover:text-cyan-300 text-[11px] sm:text-xs font-bold transition flex items-center space-x-1 border border-cyan-500/30 active:scale-95" title="AI Cắt 3-5 clip ngắn 9:16 Shorts/TikTok">
-                                <i class="fa-solid fa-scissors"></i>
-                                <span class="hidden sm:inline">Highlights</span>
-                            </button>
-                            <button onclick="openWatermarkModal(${task.id})" class="px-2.5 py-1.5 rounded-lg bg-pink-500/20 hover:bg-pink-500/30 text-pink-400 hover:text-pink-300 text-[11px] sm:text-xs font-bold transition flex items-center space-x-1 border border-pink-500/30 active:scale-95" title="Đóng dấu logo hoặc tên thương hiệu bản quyền">
-                                <i class="fa-solid fa-stamp"></i>
-                                <span class="hidden sm:inline">Đóng Dấu</span>
-                            </button>
-                            <button onclick="playVideo(${task.id}, '${encodeURIComponent(finalFile)}', '${encodeURIComponent(titleText)}')" class="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-teal-400 hover:text-teal-300 text-xs font-semibold transition" title="Xem trước video">
-                                <i class="fa-solid fa-play"></i>
-                            </button>
+                            ${!isAudioOnly ? `
+                                <button onclick="openAiStudio(${task.id})" class="px-2.5 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-400 hover:text-purple-300 text-[11px] sm:text-xs font-bold transition flex items-center space-x-1 border border-purple-500/30 active:scale-95" title="Tạo phụ đề CapCut &amp; Lồng tiếng AI">
+                                    <i class="fa-solid fa-wand-magic-sparkles"></i>
+                                    <span class="hidden sm:inline">AI Studio</span>
+                                </button>
+                                <button onclick="openHighlightsModal(${task.id})" class="px-2.5 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-400 hover:text-cyan-300 text-[11px] sm:text-xs font-bold transition flex items-center space-x-1 border border-cyan-500/30 active:scale-95" title="AI Cắt 3-5 clip ngắn 9:16 Shorts/TikTok">
+                                    <i class="fa-solid fa-scissors"></i>
+                                    <span class="hidden sm:inline">Highlights</span>
+                                </button>
+                            ` : ''}
                             <button onclick="openFolder('${encodeURIComponent(finalFile)}')" class="hidden sm:inline-flex p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 hover:text-amber-300 text-xs font-semibold transition" title="Mở trong Thư mục Windows">
                                 <i class="fa-regular fa-folder-open"></i>
                             </button>
@@ -589,15 +839,7 @@ async function handleDownloadSubmit(e) {
     const mode = document.querySelector('input[name="downloadMode"]:checked')?.value || 'video';
     const quality = document.getElementById('qualitySelect')?.value || '1080p';
 
-    if (mode === 'watermarked') {
-        const wmText = document.getElementById('inlineWmText')?.value.trim() || '@PTH_Media';
-        const wmPos = document.getElementById('inlineWmPos')?.value || 'bottom_right';
-        fetch('/api/settings', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ watermark_text: wmText, watermark_position: wmPos })
-        }).catch(() => {});
-    }
+    await saveInlineModePreset(true);
 
     const btn = document.getElementById('btnSubmit');
 
@@ -866,57 +1108,314 @@ function openCurrentVideoFolder() {
     }
 }
 
-// ==================== VIDEO PLAYER PREVIEW ====================
+// ==================== VIDEO / AUDIO PREVIEW & CUSTOM EDITOR STUDIO ====================
+let currentPreviewVariants = [];
+let currentActiveVariantKey = 'clean';
+
 function playVideo(taskId, encodedPath, encodedTitle) {
-    const rawPath = decodeURIComponent(encodedPath);
-    const title = decodeURIComponent(encodedTitle);
+    if (taskId) {
+        openPlayerEditor(taskId, null, false);
+        return;
+    }
+    const rawPath = encodedPath ? decodeURIComponent(encodedPath) : '';
+    const title = encodedTitle ? decodeURIComponent(encodedTitle) : 'Xem trước';
     currentPreviewPath = rawPath;
-    currentPreviewTaskId = taskId;
+    currentPreviewTaskId = null;
 
     const modal = document.getElementById('playerModal');
     const video = document.getElementById('videoElement');
     const titleEl = document.getElementById('playerTitle');
-    const dlClean = document.getElementById('playerDlClean');
-    const dlProcessed = document.getElementById('playerDlProcessed');
-    const dlCompressed = document.getElementById('playerDlCompressed');
-    const dlAudio = document.getElementById('playerDlAudio');
-
-    titleEl.textContent = title;
-
-    // Stream trực tiếp theo taskId hỗ trợ Range HTTP 206 cho iPhone / Android
-    if (taskId) {
-        video.src = `/media/stream/${taskId}`;
-    } else {
+    if (titleEl) titleEl.textContent = title;
+    document.getElementById('playerVideoWrap')?.classList.remove('hidden');
+    document.getElementById('playerAudioWrap')?.classList.add('hidden');
+    if (video) {
         video.src = `/media/preview?path=${encodeURIComponent(rawPath)}`;
+        video.load();
+        video.play().catch(() => {});
     }
-    video.load();
+    modal?.classList.remove('hidden');
+}
 
-    if (taskId) {
-        if (dlClean) dlClean.href = `/api/download/${taskId}?type=clean`;
-        if (dlProcessed) dlProcessed.href = `/api/download/${taskId}?type=processed`;
-        if (dlCompressed) dlCompressed.href = `/api/download/${taskId}?type=compressed`;
-        if (dlAudio) dlAudio.href = `/api/download/${taskId}?type=audio`;
+function populatePlayerEditorDefaults() {
+    const s = globalSettingsCache || {};
+    const setVal = (id, v) => {
+        const el = document.getElementById(id);
+        if (el && v !== undefined && v !== null) el.value = String(v);
+    };
+    const setChk = (id, v) => {
+        const el = document.getElementById(id);
+        if (el && v !== undefined && v !== null) el.checked = Boolean(v);
+    };
+
+    setVal('pedCompressHeight', s.compress_height || 720);
+    setVal('pedCompressCrf', s.compress_crf || 26);
+
+    setVal('pedWmType', document.getElementById('inlineWmType')?.value || s.watermark_type || 'text');
+    setVal('pedWmText', document.getElementById('inlineWmText')?.value || s.watermark_text || '@PTH_Media');
+    setVal('pedWmPos', document.getElementById('inlineWmPos')?.value || s.watermark_position || 'bottom_right');
+    setVal('pedWmColor', s.watermark_font_color || 'white');
+    const opPct = s.watermark_opacity !== undefined ? Math.round(parseFloat(s.watermark_opacity) * 100) : 85;
+    setVal('pedWmOpacity', opPct);
+    const pedOpLbl = document.getElementById('pedWmOpLbl');
+    if (pedOpLbl) pedOpLbl.textContent = `${opPct}%`;
+
+    setVal('pedAudioBitrate', document.getElementById('inlineAudioBitrate')?.value || s.audio_bitrate || '320k');
+    setVal('pedAudioSpeed', document.getElementById('inlineAudioSpeed')?.value || s.audio_speed || '1.0');
+    setChk('pedAudioStripMeta', s.strip_metadata !== undefined ? s.strip_metadata : true);
+
+    setVal('pedReupRes', document.getElementById('inlineReupRes')?.value || s.target_resolution || '1080x1920');
+    setVal('pedReupCrop', document.getElementById('inlineReupCrop')?.value || s.reup_crop_mode || 'blur');
+    setVal('pedReupSpeed', document.getElementById('inlineReupSpeed')?.value || '1.02');
+    setVal('pedReupZoom', document.getElementById('inlineReupZoom')?.value || '1.02');
+    setChk('pedReupMirror', document.getElementById('inlineReupMirror')?.checked ?? s.reup_mirror ?? false);
+    setChk('pedReupIncludeWm', document.getElementById('inlineReupWm')?.checked ?? s.reup_include_watermark ?? false);
+}
+
+async function openPlayerEditor(taskId, defaultVariant = null, openEditor = false) {
+    currentPreviewTaskId = taskId;
+    const task = tasksCache.find(t => t.id === taskId) || {};
+    currentPreviewPath = task.final_path || task.raw_path || '';
+
+    const modal = document.getElementById('playerModal');
+    const titleEl = document.getElementById('playerTitle');
+    if (titleEl) titleEl.textContent = task.title || task.url || `Video #${taskId}`;
+
+    if (document.getElementById('playerDlClean')) document.getElementById('playerDlClean').href = `/api/download/${taskId}?type=clean`;
+    if (document.getElementById('playerDlProcessed')) document.getElementById('playerDlProcessed').href = `/api/download/${taskId}?type=processed`;
+    if (document.getElementById('playerDlWatermarked')) document.getElementById('playerDlWatermarked').href = `/api/download/${taskId}?type=watermarked`;
+    if (document.getElementById('playerDlCompressed')) document.getElementById('playerDlCompressed').href = `/api/download/${taskId}?type=compressed`;
+    if (document.getElementById('playerDlAudio')) document.getElementById('playerDlAudio').href = `/api/download/${taskId}?type=audio`;
+
+    populatePlayerEditorDefaults();
+    const customSec = document.getElementById('playerCustomizerSection');
+    if (customSec) customSec.classList.toggle('hidden', !openEditor);
+
+    modal?.classList.remove('hidden');
+
+    try {
+        const res = await fetch(`/api/tasks/${taskId}/variants`);
+        const data = await res.json();
+        if (res.ok && Array.isArray(data.variants)) {
+            currentPreviewVariants = data.variants;
+            const pick = defaultVariant || data.default_variant || 'clean';
+            renderPlayerVariantTabs(pick);
+            loadVariantIntoPlayer(pick);
+            return;
+        }
+    } catch (_) {}
+
+    loadVariantIntoPlayer('clean');
+}
+
+function renderPlayerVariantTabs(activeKey) {
+    const bar = document.getElementById('playerVariantBar');
+    if (!bar) return;
+    bar.innerHTML = currentPreviewVariants.map(v => {
+        const isActive = v.key === activeKey;
+        const sizeTxt = v.exists ? ` (${formatBytes(v.file_size)})` : ' (Chưa tạo)';
+        const cls = isActive
+            ? 'px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-bold shadow flex items-center space-x-1.5 transition'
+            : (v.exists
+                ? 'px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-emerald-500/35 text-[11px] font-semibold flex items-center space-x-1.5 transition'
+                : 'px-2.5 py-1.5 rounded-lg bg-slate-950 hover:bg-slate-800 text-slate-400 border border-dashed border-slate-700 text-[11px] font-medium flex items-center space-x-1.5 transition');
+        const dot = v.exists
+            ? '<span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>'
+            : '<i class="fa-solid fa-plus text-[9px] text-slate-500"></i>';
+        return `<button type="button" onclick="onClickVariantPill('${v.key}')" class="${cls}">${dot}<span>${v.label}${sizeTxt}</span></button>`;
+    }).join('');
+}
+
+function onClickVariantPill(variantKey) {
+    const info = currentPreviewVariants.find(v => v.key === variantKey);
+    if (info && info.exists) {
+        loadVariantIntoPlayer(variantKey);
+    } else {
+        // Mở ngay tab chỉnh sửa tương ứng để tạo & xem trước
+        const sec = document.getElementById('playerCustomizerSection');
+        if (sec) sec.classList.remove('hidden');
+        const mapTab = { clean: 'clean', compressed: 'clean', watermarked: 'watermarked', audio: 'audio', processed: 'processed' };
+        switchPlayerEditTab(mapTab[variantKey] || 'clean');
+        if (variantKey === 'compressed') {
+            const act = document.getElementById('pedCleanAction');
+            if (act) act.value = 'compressed';
+        }
+        sec?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        showToast(`Bản "${info?.label || variantKey}" chưa tạo — bấm nút Áp Dụng bên dưới để tạo & xem trước ngay!`, 'info');
+    }
+}
+
+function loadVariantIntoPlayer(variantKey) {
+    currentActiveVariantKey = variantKey;
+    renderPlayerVariantTabs(variantKey);
+
+    const info = currentPreviewVariants.find(v => v.key === variantKey) || { key: variantKey, label: variantKey, media_type: variantKey === 'audio' ? 'audio' : 'video', exists: true };
+    const badge = document.getElementById('playerActiveBadge');
+    const statusEl = document.getElementById('playerPreviewStatus');
+    const dlCurrent = document.getElementById('playerDlCurrent');
+    const dlCurrentLbl = document.getElementById('playerDlCurrentLabel');
+    const videoWrap = document.getElementById('playerVideoWrap');
+    const audioWrap = document.getElementById('playerAudioWrap');
+    const video = document.getElementById('videoElement');
+    const audio = document.getElementById('audioElement');
+
+    if (badge) badge.textContent = info.label || variantKey;
+    if (statusEl) {
+        statusEl.textContent = info.exists
+            ? `Đang phát: ${info.label} • ${formatBytes(info.file_size)}`
+            : `Đang phát: ${info.label}`;
+    }
+    if (dlCurrent && currentPreviewTaskId) {
+        dlCurrent.href = info.download_url || `/api/download/${currentPreviewTaskId}?type=${variantKey}`;
+    }
+    if (dlCurrentLbl) {
+        dlCurrentLbl.textContent = `Tải ${info.label} Về Máy`;
     }
 
-    modal.classList.remove('hidden');
+    const streamSrc = info.stream_url || `/media/stream/${currentPreviewTaskId}?variant=${variantKey}&t=${Date.now()}`;
 
-    const playPromise = video.play();
-    if (playPromise !== undefined) {
-        playPromise.catch(() => {
-            console.log('iOS chặn tự động phát có âm thanh, người dùng bấm Play thủ công');
+    if (info.media_type === 'audio' || variantKey === 'audio') {
+        if (video) {
+            video.pause();
+            video.removeAttribute('src');
+        }
+        videoWrap?.classList.add('hidden');
+        audioWrap?.classList.remove('hidden');
+        const aTitle = document.getElementById('audioPreviewTitle');
+        const aMeta = document.getElementById('audioPreviewMeta');
+        if (aTitle) aTitle.textContent = document.getElementById('playerTitle')?.textContent || 'Nghe thử MP3';
+        if (aMeta) aMeta.textContent = `${info.label} • ${info.file_size ? formatBytes(info.file_size) : 'MP3'}`;
+        if (audio) {
+            audio.src = streamSrc;
+            audio.load();
+            audio.play().catch(() => {});
+        }
+    } else {
+        if (audio) {
+            audio.pause();
+            audio.removeAttribute('src');
+        }
+        audioWrap?.classList.add('hidden');
+        videoWrap?.classList.remove('hidden');
+        if (video) {
+            video.src = streamSrc;
+            video.load();
+            video.play().catch(() => {});
+        }
+    }
+}
+
+function togglePlayerCustomizer() {
+    const sec = document.getElementById('playerCustomizerSection');
+    if (sec) sec.classList.toggle('hidden');
+}
+
+function switchPlayerEditTab(tab) {
+    const map = {
+        clean: { div: 'pedTabClean', btn: 'pedBtnClean', cls: 'text-emerald-400' },
+        watermarked: { div: 'pedTabWatermarked', btn: 'pedBtnWatermarked', cls: 'text-pink-400' },
+        audio: { div: 'pedTabAudio', btn: 'pedBtnAudio', cls: 'text-teal-400' },
+        processed: { div: 'pedTabProcessed', btn: 'pedBtnProcessed', cls: 'text-purple-400' },
+    };
+    Object.entries(map).forEach(([k, cfg]) => {
+        document.getElementById(cfg.div)?.classList.toggle('hidden', k !== tab);
+        const btn = document.getElementById(cfg.btn);
+        if (btn) {
+            btn.className = (k === tab)
+                ? `py-1.5 px-2 rounded-lg bg-slate-800 ${cfg.cls} shadow flex items-center justify-center space-x-1`
+                : 'py-1.5 px-2 rounded-lg text-slate-400 hover:text-white flex items-center justify-center space-x-1';
+        }
+    });
+}
+
+async function submitPlayerCustomEdit(modeType) {
+    if (!currentPreviewTaskId) return;
+    const prog = document.getElementById('playerRenderProgress');
+    const progTxt = document.getElementById('playerRenderProgressText');
+
+    let payload = {};
+    if (modeType === 'clean_or_compress') {
+        const act = document.getElementById('pedCleanAction')?.value || 'compressed';
+        payload = {
+            mode: act,
+            strip_metadata: true,
+            compress_height: parseInt(document.getElementById('pedCompressHeight')?.value || '720', 10),
+            compress_crf: parseInt(document.getElementById('pedCompressCrf')?.value || '26', 10),
+        };
+    } else if (modeType === 'watermarked') {
+        const sizeVal = (document.getElementById('pedWmSize')?.value || '36|0.20').split('|');
+        payload = {
+            mode: 'watermarked',
+            watermark_type: document.getElementById('pedWmType')?.value || 'text',
+            watermark_text: document.getElementById('pedWmText')?.value.trim() || '@PTH_Media',
+            position: document.getElementById('pedWmPos')?.value || 'bottom_right',
+            font_size: parseInt(sizeVal[0] || '36', 10),
+            scale_factor: parseFloat(sizeVal[1] || '0.20'),
+            font_color: document.getElementById('pedWmColor')?.value || 'white',
+            opacity: (parseInt(document.getElementById('pedWmOpacity')?.value || '85', 10)) / 100.0,
+        };
+    } else if (modeType === 'audio') {
+        payload = {
+            mode: 'audio',
+            audio_bitrate: document.getElementById('pedAudioBitrate')?.value || '320k',
+            audio_speed: parseFloat(document.getElementById('pedAudioSpeed')?.value || '1.0'),
+            strip_metadata: document.getElementById('pedAudioStripMeta')?.checked ?? true,
+        };
+    } else {
+        payload = {
+            mode: 'processed',
+            target_resolution: document.getElementById('pedReupRes')?.value || '1080x1920',
+            crop_mode: document.getElementById('pedReupCrop')?.value || 'blur',
+            speed_factor: parseFloat(document.getElementById('pedReupSpeed')?.value || '1.02'),
+            zoom_factor: parseFloat(document.getElementById('pedReupZoom')?.value || '1.02'),
+            mirror: document.getElementById('pedReupMirror')?.checked ?? false,
+            include_watermark: document.getElementById('pedReupIncludeWm')?.checked ?? false,
+            strip_metadata: true,
+        };
+    }
+
+    if (prog) prog.classList.remove('hidden');
+    if (progTxt) progTxt.textContent = 'Đang xử lý FFmpeg bản chỉnh sửa để xem trước...';
+
+    try {
+        const res = await fetch(`/api/tasks/${currentPreviewTaskId}/render-custom`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
         });
+        const data = await res.json();
+        if (res.ok && data.status === 'success') {
+            if (Array.isArray(data.variants)) {
+                currentPreviewVariants = data.variants;
+            }
+            loadVariantIntoPlayer(data.variant);
+            showToast(`✅ Đã tạo & phát bản "${data.label}"! Bấm Tải hoặc quay lại tải bất kỳ lúc nào!`, 'success');
+            loadTasks();
+            loadStats();
+        } else {
+            showToast(data.detail || 'Lỗi khi tạo bản chỉnh sửa', 'error');
+        }
+    } catch (e) {
+        showToast('Lỗi kết nối máy chủ khi render xem trước', 'error');
+    } finally {
+        if (prog) prog.classList.add('hidden');
     }
 }
 
 function closePlayerModal() {
     const modal = document.getElementById('playerModal');
     const video = document.getElementById('videoElement');
+    const audio = document.getElementById('audioElement');
     if (video) {
         video.pause();
         video.removeAttribute('src');
         video.load();
     }
-    modal.classList.add('hidden');
+    if (audio) {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+    }
+    modal?.classList.add('hidden');
 }
 
 // ==================== TIỆN ÍCH GIAO DIỆN ====================
@@ -945,6 +1444,10 @@ function openModal(id) {
 }
 
 function closeModal(id) {
+    if (id === 'playerModal') {
+        closePlayerModal();
+        return;
+    }
     const el = document.getElementById(id);
     if (el) el.classList.add('hidden');
 }
@@ -952,7 +1455,9 @@ function closeModal(id) {
 // Đóng modal khi bấm Escape hoặc bấm ra vùng mờ bên ngoài
 window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-        document.querySelectorAll('[id$="Modal"]').forEach(m => m.classList.add('hidden'));
+        document.querySelectorAll('[id$="Modal"]').forEach(m => {
+            if (!m.classList.contains('hidden')) closeModal(m.id);
+        });
     }
 });
 
@@ -1297,7 +1802,14 @@ async function triggerAiAntiCopyright() {
 }
 
 function previewAntiCopyVideo() {
+    if (currentAiTaskId) {
+        closeModal('aiStudioModal');
+        openPlayerEditor(currentAiTaskId, 'anticopy', false);
+        return;
+    }
     if (!currentAntiCopyDownloadUrl) return;
+    document.getElementById('playerVideoWrap')?.classList.remove('hidden');
+    document.getElementById('playerAudioWrap')?.classList.add('hidden');
     const video = document.getElementById('videoElement');
     const titleEl = document.getElementById('playerTitle');
     if (titleEl) titleEl.textContent = 'Video Đã Lách Bản Quyền';
@@ -1496,20 +2008,105 @@ function playHighlightClip(clipUrl, title) {
 // ==================== BỘ ĐÓNG DẤU BẢN QUYỀN THƯƠNG HIỆU ====================
 let currentWmTab = 'text';
 
-function openWatermarkModal(taskId) {
-    const wmTaskIdInput = document.getElementById('wmTaskId');
-    if (wmTaskIdInput) wmTaskIdInput.value = taskId;
+function renderWmPreviewCanvas() {
+    const canvas = document.getElementById('wmPreviewCanvas');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
 
-    const task = tasksCache.find(t => t.id === taskId);
-    const wmTextInput = document.getElementById('wmTextInput');
-    if (wmTextInput && (!wmTextInput.value || wmTextInput.value === '@PTH_Media')) {
-        const customHt = document.getElementById('settingHashtags')?.value || '';
-        const matchBrand = customHt.match(/#(\w+)/);
-        if (matchBrand) {
-            wmTextInput.value = '@' + matchBrand[1];
-        }
+    // Vẽ khung nền video mẫu 16:9 gradient chuyên nghiệp
+    const grad = ctx.createLinearGradient(0, 0, W, H);
+    grad.addColorStop(0, '#0f172a');
+    grad.addColorStop(0.55, '#1e1b4b');
+    grad.addColorStop(1, '#111827');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+
+    // Lưới trang trí nhẹ giả lập khung video
+    ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(12, 12, W - 24, H - 24);
+    ctx.fillStyle = 'rgba(255,255,255,0.16)';
+    ctx.font = 'bold 14px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('KHUNG HÌNH VIDEO MẪU (16:9)', W / 2, H / 2);
+
+    const pos = document.querySelector('input[name="wmPosition"]:checked')?.value || 'bottom_right';
+    const opacity = (parseInt(document.getElementById('wmOpacitySlider')?.value || '85', 10)) / 100.0;
+    const pad = 16;
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0.1, Math.min(1.0, opacity));
+
+    if (currentWmTab === 'image' && wmLogoImageObj && wmLogoImageObj.naturalWidth > 0) {
+        const scale = parseFloat(document.getElementById('wmScaleFactor')?.value || '0.20');
+        const drawW = Math.max(24, W * scale);
+        const drawH = drawW * (wmLogoImageObj.naturalHeight / wmLogoImageObj.naturalWidth);
+        let x = W - drawW - pad, y = H - drawH - pad;
+        if (pos === 'top_left') { x = pad; y = pad; }
+        else if (pos === 'top_right') { x = W - drawW - pad; y = pad; }
+        else if (pos === 'bottom_left') { x = pad; y = H - drawH - pad; }
+        else if (pos === 'center') { x = (W - drawW) / 2; y = (H - drawH) / 2; }
+        ctx.drawImage(wmLogoImageObj, x, y, drawW, drawH);
+    } else {
+        const txt = document.getElementById('wmTextInput')?.value.trim() || '@PTH_Media';
+        const fontPx = Math.round((parseInt(document.getElementById('wmFontSize')?.value || '36', 10)) * 0.48);
+        const colorMap = { white: '#ffffff', yellow: '#fde047', cyan: '#22d3ee', red: '#f87171', green: '#4ade80' };
+        const color = colorMap[document.getElementById('wmFontColor')?.value || 'white'] || '#ffffff';
+
+        ctx.font = `bold ${fontPx}px monospace`;
+        const metrics = ctx.measureText(txt);
+        const tw = metrics.width;
+        const th = fontPx;
+
+        let tx = W - tw - pad, ty = H - pad;
+        if (pos === 'top_left') { tx = pad; ty = pad + th; }
+        else if (pos === 'top_right') { tx = W - tw - pad; ty = pad + th; }
+        else if (pos === 'bottom_left') { tx = pad; ty = H - pad; }
+        else if (pos === 'center') { tx = (W - tw) / 2; ty = (H + th) / 2; }
+
+        ctx.fillStyle = 'rgba(0,0,0,0.45)';
+        ctx.fillRect(tx - 6, ty - th - 2, tw + 12, th + 8);
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'alphabetic';
+        ctx.fillStyle = color;
+        ctx.fillText(txt, tx, ty);
     }
+    ctx.restore();
+}
+
+function openWatermarkModal(taskId = null) {
+    const wmTaskIdInput = document.getElementById('wmTaskId');
+    const numericId = taskId ? parseInt(taskId, 10) : 0;
+    if (wmTaskIdInput) wmTaskIdInput.value = numericId ? String(numericId) : '';
+
+    const subtitleEl = document.getElementById('wmModalSubtitle');
+    const btnLbl = document.getElementById('btnSubmitWmLabel');
+    if (numericId > 0) {
+        const task = tasksCache.find(t => t.id === numericId);
+        if (subtitleEl) subtitleEl.textContent = `Đóng dấu cho Video #${numericId}: ${(task?.title || '').substring(0, 45)}`;
+        if (btnLbl) btnLbl.textContent = 'Đóng Dấu & Xem Trước Video Ngay';
+    } else {
+        if (subtitleEl) subtitleEl.textContent = 'Cấu hình mẫu đóng dấu mặc định trước khi tải video (tự lưu)';
+        if (btnLbl) btnLbl.textContent = 'Lưu Cấu Hình & Xem Mẫu';
+    }
+
+    // Đồng bộ giá trị từ thanh tùy chỉnh nhanh phía ngoài nếu đang cài đặt preset
+    const inText = document.getElementById('inlineWmText')?.value.trim();
+    const wmTextInput = document.getElementById('wmTextInput');
+    if (wmTextInput && inText) wmTextInput.value = inText;
+    const inPos = document.getElementById('inlineWmPos')?.value;
+    if (inPos) {
+        const r = document.querySelector(`input[name="wmPosition"][value="${inPos}"]`);
+        if (r) r.checked = true;
+    }
+    const inType = document.getElementById('inlineWmType')?.value;
+    if (inType) switchWmTab(inType);
+
+    loadLogoInfo();
     openModal('watermarkModal');
+    setTimeout(renderWmPreviewCanvas, 40);
 }
 
 function switchWmTab(type) {
@@ -1530,55 +2127,90 @@ function switchWmTab(type) {
         if (imgBtn) imgBtn.className = 'flex-1 py-2 rounded-lg bg-slate-800 text-pink-400 shadow transition flex items-center justify-center space-x-1.5';
         if (textBtn) textBtn.className = 'flex-1 py-2 rounded-lg text-slate-400 hover:text-white transition flex items-center justify-center space-x-1.5';
     }
+    renderWmPreviewCanvas();
 }
 
 async function submitCustomWatermark() {
-    const taskId = parseInt(document.getElementById('wmTaskId')?.value);
-    if (!taskId) return;
-
+    const taskId = parseInt(document.getElementById('wmTaskId')?.value || '0', 10);
     const wmText = document.getElementById('wmTextInput')?.value.trim() || '@PTH_Media';
-    const fontSize = parseInt(document.getElementById('wmFontSize')?.value) || 36;
+    const fontSize = parseInt(document.getElementById('wmFontSize')?.value, 10) || 36;
     const fontColor = document.getElementById('wmFontColor')?.value || 'white';
     const scaleFactor = parseFloat(document.getElementById('wmScaleFactor')?.value) || 0.20;
     const position = document.querySelector('input[name="wmPosition"]:checked')?.value || 'bottom_right';
-    const opacity = (parseInt(document.getElementById('wmOpacitySlider')?.value) || 85) / 100.0;
+    const opacity = (parseInt(document.getElementById('wmOpacitySlider')?.value, 10) || 85) / 100.0;
+
+    // Luôn đồng bộ cài đặt vào thanh ngoài + Settings server
+    const settingsPayload = {
+        watermark_type: currentWmTab,
+        watermark_text: wmText,
+        watermark_position: position,
+        watermark_opacity: opacity,
+        watermark_font_size: fontSize,
+        watermark_font_color: fontColor,
+        watermark_scale: scaleFactor,
+    };
 
     const btn = document.getElementById('btnSubmitWatermark');
     if (btn) {
         btn.disabled = true;
-        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1"></i>Đang đóng dấu...`;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1"></i><span>${taskId ? 'Đang đóng dấu &amp; tạo xem trước...' : 'Đang lưu mẫu...'}</span>`;
     }
 
     try {
-        const res = await fetch('/api/ai/watermark', {
+        // Lưu cấu hình chung để dùng lại lần sau
+        const sRes = await fetch('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(settingsPayload),
+        });
+        if (sRes.ok) {
+            const sd = await sRes.json();
+            if (sd.settings) syncControlsFromSettings(sd.settings);
+        }
+
+        // Nếu mở trước khi tải (chế độ Preset)
+        if (!taskId) {
+            const wmRadio = document.querySelector('input[name="downloadMode"][value="watermarked"]');
+            if (wmRadio) {
+                wmRadio.checked = true;
+                onDownloadModeChange('watermarked');
+            }
+            showToast('✅ Đã lưu mẫu Đóng Dấu! Dán link rồi bấm TẢI NGAY để áp dụng!', 'success');
+            closeModal('watermarkModal');
+            return;
+        }
+
+        // Nếu đang chỉnh sửa Video đã tải -> render ngay & mở trình xem bản đã đóng dấu!
+        const res = await fetch(`/api/tasks/${taskId}/render-custom`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-                task_id: taskId,
+                mode: 'watermarked',
                 watermark_type: currentWmTab,
                 watermark_text: wmText,
                 position: position,
                 opacity: opacity,
                 font_size: fontSize,
                 font_color: fontColor,
-                scale_factor: scaleFactor
-            })
+                scale_factor: scaleFactor,
+            }),
         });
-
         const data = await res.json();
-        if (res.ok) {
-            showToast('⚡ Bắt đầu đóng dấu bản quyền cho video!', 'success');
+        if (res.ok && data.status === 'success') {
+            showToast('✅ Đã đóng dấu xong! Đang mở bản xem trước &amp; nút tải về...', 'success');
             closeModal('watermarkModal');
-            loadTasks();
+            await loadTasks();
+            await loadStats();
+            openPlayerEditor(taskId, 'watermarked', true);
         } else {
-            showToast(data.detail || 'Lỗi khi bắt đầu đóng dấu', 'error');
+            showToast(data.detail || 'Lỗi khi đóng dấu video', 'error');
         }
     } catch (e) {
         showToast('Lỗi mạng khi kết nối máy chủ', 'error');
     } finally {
         if (btn) {
             btn.disabled = false;
-            btn.innerHTML = `<i class="fa-solid fa-stamp mr-1"></i><span>Đóng Dấu Bản Quyền Ngay</span>`;
+            btn.innerHTML = `<i class="fa-solid fa-stamp"></i><span id="btnSubmitWmLabel">${taskId ? 'Đóng Dấu &amp; Xem Trước Video Ngay' : 'Lưu Cấu Hình &amp; Xem Mẫu'}</span>`;
         }
     }
 }

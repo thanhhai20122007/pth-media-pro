@@ -31,6 +31,7 @@ COOKIE_FILE = os.path.join(DATA_DIR, "cookies.txt")
 
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 LOGO_PATH = os.path.join(ASSETS_DIR, "logo.png")
+CUSTOM_LOGO_PATH = os.path.join(DATA_DIR, "custom_logo.png")
 
 PROFILES_DIR = os.path.join(BASE_DIR, "profiles")
 BROWSER_DATA_DIR = os.path.join(PROFILES_DIR, "browser_data")
@@ -72,21 +73,38 @@ SUPPORTED_DOMAINS = (
     "xhslink.com",
     "bilibili.com",
     "capcut.com",
+    "t.me",
+    "telegram.me",
+    "telegram.dog",
 )
 
 # Cấu hình mặc định
 DEFAULT_SETTINGS = {
     "auto_clipboard": True,
     "anti_duplicate": False,
-    "download_mode": "video",  # video | audio | processed
+    "auto_compress": False,
+    "compress_crf": 26,
+    "compress_height": 720,
+    "download_mode": "video",  # video | watermarked | audio | processed
     "target_resolution": "1080x1920",  # 1080x1920 (9:16) | original
+    "reup_crop_mode": "blur",  # blur | black | fill
+    "reup_mirror": False,
+    "reup_include_watermark": False,
     "speed_factor": 1.02,
     "zoom_factor": 1.02,
     "blur_background": True,  # Tạo nền mờ hai bên cho video 9:16
     "strip_metadata": True,
+    "auto_watermark": False,
     "watermark_enabled": False,
-    "watermark_position": "top_right",  # top_right | top_left | bottom_right | bottom_left
+    "watermark_type": "text",
+    "watermark_text": "@PTH_Media",
+    "watermark_font_size": 36,
+    "watermark_font_color": "white",
+    "watermark_scale": 0.20,
+    "watermark_position": "bottom_right",  # top_right | top_left | bottom_right | bottom_left | center
     "watermark_opacity": 0.85,
+    "audio_bitrate": "320k",
+    "audio_speed": 1.0,
     "custom_hashtags": "#xuhuong #viral #reels #shorts",
     "max_concurrent_downloads": 4,  # Số tác vụ tải song song cùng lúc (1-10)
     "web_port": 5000,

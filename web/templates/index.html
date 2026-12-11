@@ -143,7 +143,7 @@
                             <input 
                                 type="text" 
                                 id="urlInput" 
-                                placeholder="Dán 1 hoặc NHIỀU link (TikTok, YouTube, Facebook, Threads, Insta...) - Tự động tải song song" 
+                                placeholder="Dán 1 hoặc NHIỀU link (TikTok, YouTube, Facebook, Threads, Insta, Telegram công khai...)" 
                                 class="w-full pl-10 pr-24 py-3.5 bg-slate-900/90 border border-slate-700 rounded-xl text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500 focus:border-transparent transition text-base font-normal shadow-inner"
                                 required
                             />
@@ -172,7 +172,7 @@
                         <!-- Radio Mode Selector -->
                         <div class="flex flex-wrap items-center gap-2" id="modeSelector">
                             <label class="cursor-pointer">
-                                <input type="radio" name="downloadMode" value="video" class="peer sr-only" checked onchange="toggleWatermarkInlineBar(false)">
+                                <input type="radio" name="downloadMode" value="video" class="peer sr-only" checked onchange="onDownloadModeChange('video')">
                                 <span class="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center space-x-1.5 border border-slate-700 bg-slate-900/70 text-slate-300 peer-checked:bg-emerald-500/20 peer-checked:text-emerald-400 peer-checked:border-emerald-500/40 transition">
                                     <i class="fa-solid fa-video"></i>
                                     <span>Video Sạch (Không Logo)</span>
@@ -180,7 +180,7 @@
                             </label>
 
                             <label class="cursor-pointer">
-                                <input type="radio" name="downloadMode" value="watermarked" class="peer sr-only" onchange="toggleWatermarkInlineBar(true)">
+                                <input type="radio" name="downloadMode" value="watermarked" class="peer sr-only" onchange="onDownloadModeChange('watermarked')">
                                 <span class="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center space-x-1.5 border border-slate-700 bg-slate-900/70 text-slate-300 peer-checked:bg-pink-500/20 peer-checked:text-pink-400 peer-checked:border-pink-500/40 transition" title="Tự động gắn tên kênh hoặc logo thương hiệu">
                                     <i class="fa-solid fa-stamp"></i>
                                     <span>Đóng Dấu Bản Quyền (Tùy Chọn)</span>
@@ -188,7 +188,7 @@
                             </label>
 
                             <label class="cursor-pointer">
-                                <input type="radio" name="downloadMode" value="audio" class="peer sr-only" onchange="toggleWatermarkInlineBar(false)">
+                                <input type="radio" name="downloadMode" value="audio" class="peer sr-only" onchange="onDownloadModeChange('audio')">
                                 <span class="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center space-x-1.5 border border-slate-700 bg-slate-900/70 text-slate-300 peer-checked:bg-teal-500/20 peer-checked:text-teal-400 peer-checked:border-teal-500/40 transition">
                                     <i class="fa-solid fa-music"></i>
                                     <span>Tách Nhạc MP3 320k</span>
@@ -196,7 +196,7 @@
                             </label>
 
                             <label class="cursor-pointer">
-                                <input type="radio" name="downloadMode" value="processed" class="peer sr-only" onchange="toggleWatermarkInlineBar(false)">
+                                <input type="radio" name="downloadMode" value="processed" class="peer sr-only" onchange="onDownloadModeChange('processed')">
                                 <span class="px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center space-x-1.5 border border-slate-700 bg-slate-900/70 text-slate-300 peer-checked:bg-purple-500/20 peer-checked:text-purple-400 peer-checked:border-purple-500/40 transition">
                                     <i class="fa-solid fa-wand-magic-sparkles"></i>
                                     <span>Lách Bản Quyền 9:16 (FFmpeg)</span>
@@ -238,26 +238,134 @@
                         </div>
                     </div>
 
-                    <!-- Inline Watermark Config Bar (Hiển thị khi chọn chế độ Đóng Dấu Bản Quyền) -->
-                    <div id="inlineWatermarkBar" class="hidden p-3 rounded-xl bg-slate-900/90 border border-pink-500/30 flex flex-wrap items-center justify-between gap-3 text-xs transition-all">
-                        <div class="flex flex-wrap items-center gap-2 flex-1">
-                            <span class="text-pink-400 font-bold flex items-center space-x-1">
-                                <i class="fa-solid fa-stamp"></i>
-                                <span>Chữ đóng dấu:</span>
-                            </span>
-                            <input type="text" id="inlineWmText" placeholder="Ví dụ: @Kenh_Cua_Ban" class="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-white font-mono text-xs focus:outline-none focus:border-pink-500 flex-1 min-w-[180px]" value="@PTH_Media">
-                            <select id="inlineWmPos" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white text-xs">
-                                <option value="bottom_right" selected>Góc Dưới Phải</option>
-                                <option value="top_right">Góc Trên Phải</option>
-                                <option value="bottom_left">Góc Dưới Trái</option>
-                                <option value="top_left">Góc Trên Trái</option>
-                                <option value="center">Chính Giữa</option>
-                            </select>
+                    <!-- Inline Config Panel Cho Tất Cả 4 Tính Năng (Hiển thị trực tiếp tùy chỉnh theo nút đang chọn) -->
+                    <div id="modeCustomizerBar" class="p-3 rounded-xl bg-slate-900/90 border border-emerald-500/30 space-y-2.5 text-xs transition-all">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="flex items-center space-x-2">
+                                <i id="modeCustomizerIcon" class="fa-solid fa-sliders text-emerald-400"></i>
+                                <span id="modeCustomizerTitle" class="font-bold text-emerald-400">Tùy chỉnh: Video Sạch (Không Logo)</span>
+                            </div>
+                            <div class="flex items-center space-x-2">
+                                <button type="button" onclick="saveInlineModePreset()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 text-[11px] font-semibold transition">
+                                    <i class="fa-regular fa-floppy-disk mr-1"></i>Lưu tùy chỉnh này
+                                </button>
+                                <button type="button" onclick="toggleModeCustomizerBody()" id="btnToggleModeCustomizer" class="text-[11px] text-slate-400 hover:text-white px-2 py-1 rounded bg-slate-800/70">
+                                    <i class="fa-solid fa-chevron-up"></i>
+                                </button>
+                            </div>
                         </div>
-                        <button type="button" onclick="openModal('watermarkModal')" class="text-pink-300 hover:text-white text-[11px] font-semibold underline flex items-center space-x-1">
-                            <i class="fa-solid fa-sliders"></i>
-                            <span>Tùy chỉnh sâu (Logo ảnh/Độ mờ)</span>
-                        </button>
+
+                        <div id="modeCustomizerBody" class="space-y-2 pt-1 border-t border-slate-800/80">
+                            <!-- 1. Tùy chỉnh Video Sạch -->
+                            <div id="inlineCfgVideo" class="flex flex-wrap items-center justify-between gap-3">
+                                <div class="flex flex-wrap items-center gap-3">
+                                    <label class="inline-flex items-center space-x-1.5 cursor-pointer text-slate-300">
+                                        <input type="checkbox" id="inlineStripMeta" checked class="w-3.5 h-3.5 rounded accent-emerald-500">
+                                        <span>Xóa sạch Metadata gốc</span>
+                                    </label>
+                                    <label class="inline-flex items-center space-x-1.5 cursor-pointer text-slate-300">
+                                        <input type="checkbox" id="inlineAutoCompress" class="w-3.5 h-3.5 rounded accent-amber-500">
+                                        <span>Tạo sẵn thêm bản Nén Gọn Zalo/Tele</span>
+                                    </label>
+                                    <select id="inlineCompressCrf" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white text-[11px]" title="Mức nén khi tạo bản nén gọn">
+                                        <option value="24">Nén Nhẹ (Siêu Nét)</option>
+                                        <option value="26" selected>Nén Chuẩn (Gọn &amp; Đẹp)</option>
+                                        <option value="29">Nén Mạnh (Gửi Zalo Siêu Nhẹ)</option>
+                                    </select>
+                                </div>
+                                <span class="text-[11px] text-slate-400">
+                                    <i class="fa-solid fa-eye text-emerald-400 mr-1"></i>Tải xong bấm <b class="text-white">Xem &amp; Chỉnh Sửa</b> trên thẻ video để xem trước &amp; tải từng bản bất cứ lúc nào!
+                                </span>
+                            </div>
+
+                            <!-- 2. Tùy chỉnh Đóng Dấu Bản Quyền -->
+                            <div id="inlineCfgWatermarked" class="hidden flex flex-wrap items-center justify-between gap-2.5">
+                                <div class="flex flex-wrap items-center gap-2 flex-1">
+                                    <select id="inlineWmType" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-pink-300 font-semibold text-xs">
+                                        <option value="text" selected>Chữ (Text)</option>
+                                        <option value="image">Logo Ảnh (PNG)</option>
+                                    </select>
+                                    <input type="text" id="inlineWmText" placeholder="Ví dụ: @Kenh_Cua_Ban" class="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-white font-mono text-xs focus:outline-none focus:border-pink-500 flex-1 min-w-[160px]" value="@PTH_Media">
+                                    <select id="inlineWmPos" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white text-xs">
+                                        <option value="bottom_right" selected>Góc Dưới Phải</option>
+                                        <option value="top_right">Góc Trên Phải</option>
+                                        <option value="bottom_left">Góc Dưới Trái</option>
+                                        <option value="top_left">Góc Trên Trái</option>
+                                        <option value="center">Chính Giữa</option>
+                                    </select>
+                                    <select id="inlineWmOpacity" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white text-xs" title="Độ mờ dấu">
+                                        <option value="1.0">Đậm 100%</option>
+                                        <option value="0.85" selected>Mờ 85% (Chuẩn)</option>
+                                        <option value="0.65">Mờ 65%</option>
+                                        <option value="0.40">Mờ 40%</option>
+                                    </select>
+                                </div>
+                                <button type="button" onclick="openWatermarkModal(null)" class="px-3 py-1 rounded-lg bg-pink-500/20 hover:bg-pink-500/30 border border-pink-500/40 text-pink-300 hover:text-white text-[11px] font-bold flex items-center space-x-1 transition">
+                                    <i class="fa-solid fa-eye"></i>
+                                    <span>Tùy chỉnh sâu, Up Logo &amp; Xem Mẫu</span>
+                                </button>
+                            </div>
+
+                            <!-- 3. Tùy chỉnh Tách Nhạc MP3 -->
+                            <div id="inlineCfgAudio" class="hidden flex flex-wrap items-center justify-between gap-3">
+                                <div class="flex flex-wrap items-center gap-2.5">
+                                    <div class="flex items-center space-x-1.5">
+                                        <span class="text-teal-300 font-semibold">Chất lượng MP3:</span>
+                                        <select id="inlineAudioBitrate" class="bg-slate-800 border border-slate-700 rounded-lg px-2.5 py-1 text-white text-xs font-semibold">
+                                            <option value="320k" selected>320kbps (Studio Siêu Nét)</option>
+                                            <option value="192k">192kbps (Cân Bằng)</option>
+                                            <option value="128k">128kbps (Dung Lượng Nhẹ)</option>
+                                        </select>
+                                    </div>
+                                    <div class="flex items-center space-x-1.5">
+                                        <span class="text-teal-300 font-semibold">Tốc độ:</span>
+                                        <select id="inlineAudioSpeed" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white text-xs">
+                                            <option value="1.0" selected>1.00x (Chuẩn Gốc)</option>
+                                            <option value="1.02">1.02x (Nhanh Nhẹ)</option>
+                                            <option value="1.05">1.05x (Sôi Động)</option>
+                                            <option value="0.95">0.95x (Chậm Chill)</option>
+                                        </select>
+                                    </div>
+                                </div>
+                                <span class="text-[11px] text-slate-400">
+                                    <i class="fa-solid fa-headphones text-teal-400 mr-1"></i>Tải xong có trình nghe thử MP3 ngay trên web trước khi tải về!
+                                </span>
+                            </div>
+
+                            <!-- 4. Tùy chỉnh Lách Bản Quyền 9:16 -->
+                            <div id="inlineCfgProcessed" class="hidden flex flex-wrap items-center justify-between gap-2.5">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <select id="inlineReupRes" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-purple-300 font-semibold text-xs">
+                                        <option value="1080x1920" selected>Khung Dọc 9:16 (1080×1920)</option>
+                                        <option value="original">Giữ Tỉ Lệ Gốc (Chỉ Lách Audio/Video)</option>
+                                    </select>
+                                    <select id="inlineReupCrop" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white text-xs">
+                                        <option value="blur" selected>Nền Mờ Nghệ Thuật</option>
+                                        <option value="fill">Cắt Tràn Viền (Full 9:16)</option>
+                                        <option value="black">Viền Đen Cinema</option>
+                                    </select>
+                                    <select id="inlineReupSpeed" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white text-xs" title="Tốc độ video">
+                                        <option value="1.00">Tốc độ 1.00x</option>
+                                        <option value="1.02" selected>Tốc độ 1.02x</option>
+                                        <option value="1.04">Tốc độ 1.04x</option>
+                                        <option value="1.06">Tốc độ 1.06x</option>
+                                    </select>
+                                    <select id="inlineReupZoom" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white text-xs" title="Phóng nhẹ đổi điểm ảnh">
+                                        <option value="1.00">Zoom 1.00x</option>
+                                        <option value="1.02" selected>Zoom 1.02x</option>
+                                        <option value="1.04">Zoom 1.04x</option>
+                                    </select>
+                                    <label class="inline-flex items-center space-x-1 cursor-pointer text-slate-300 bg-slate-800/80 border border-slate-700 px-2 py-1 rounded-lg">
+                                        <input type="checkbox" id="inlineReupMirror" class="w-3.5 h-3.5 rounded accent-purple-500">
+                                        <span>Lật gương</span>
+                                    </label>
+                                    <label class="inline-flex items-center space-x-1 cursor-pointer text-slate-300 bg-slate-800/80 border border-slate-700 px-2 py-1 rounded-lg">
+                                        <input type="checkbox" id="inlineReupWm" class="w-3.5 h-3.5 rounded accent-pink-500">
+                                        <span>Kèm Logo</span>
+                                    </label>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                 </form>
 
@@ -269,6 +377,7 @@
                     <span class="flex items-center space-x-1"><i class="fa-brands fa-facebook text-blue-500"></i><span>Facebook Reels HD</span></span>
                     <span class="flex items-center space-x-1"><i class="fa-brands fa-instagram text-fuchsia-400"></i><span>Instagram</span></span>
                     <span class="flex items-center space-x-1"><i class="fa-brands fa-threads text-white"></i><span>Threads</span></span>
+                    <span class="flex items-center space-x-1"><i class="fa-brands fa-telegram text-sky-400"></i><span>Telegram (Kênh Công Khai)</span></span>
                     <span class="flex items-center space-x-1"><i class="fa-brands fa-x-twitter text-slate-200"></i><span>Twitter/X</span></span>
                     <span class="flex items-center space-x-1"><i class="fa-solid fa-play text-orange-400"></i><span>Douyin HD</span></span>
                 </div>
@@ -495,51 +604,305 @@
         </div>
     </div>
 
-    <!-- ==================== MODAL: VIDEO PREVIEW PLAYER ==================== -->
-    <div id="playerModal" class="fixed inset-0 bg-slate-950/90 backdrop-blur-md z-[60] flex items-center justify-center p-4 hidden">
-        <div class="bg-slate-900 border border-slate-700 rounded-2xl max-w-3xl w-full p-5 space-y-3 shadow-2xl relative">
-            <div class="flex items-center justify-between border-b border-slate-800 pb-2">
-                <h3 id="playerTitle" class="font-bold text-white text-sm truncate max-w-md">Xem trước video</h3>
+    <!-- ==================== MODAL: VIDEO PREVIEW, VARIANT SWITCHER & CUSTOM EDITOR ==================== -->
+    <div id="playerModal" class="fixed inset-0 bg-slate-950/90 backdrop-blur-md z-[60] flex items-center justify-center p-2 sm:p-4 hidden">
+        <div class="bg-slate-900 border border-slate-700 rounded-2xl max-w-4xl w-full p-4 sm:p-5 space-y-3 shadow-2xl relative max-h-[95vh] overflow-y-auto">
+            <div class="flex items-center justify-between border-b border-slate-800 pb-2.5 gap-2">
+                <div class="flex items-center space-x-2 min-w-0">
+                    <h3 id="playerTitle" class="font-bold text-white text-sm truncate max-w-md">Xem trước video</h3>
+                    <span id="playerActiveBadge" class="px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 whitespace-nowrap">Bản Đang Xem</span>
+                </div>
                 <button onclick="closePlayerModal()" class="text-slate-400 hover:text-white p-1"><i class="fa-solid fa-xmark text-lg"></i></button>
             </div>
-            <div class="aspect-video bg-black rounded-xl overflow-hidden flex items-center justify-center">
-                <video id="videoElement" controls playsinline webkit-playsinline preload="auto" class="w-full h-full max-h-[70vh] object-contain"></video>
+
+            <!-- Thanh chuyển đổi nhanh giữa các phiên bản đã lưu (Gốc vs Đã Chỉnh Sửa) -->
+            <div class="space-y-1">
+                <div class="flex items-center justify-between text-[11px] text-slate-400">
+                    <span><i class="fa-solid fa-layer-group text-cyan-400 mr-1"></i><b>Chọn phiên bản để xem trước &amp; tải về:</b></span>
+                    <span id="playerPreviewStatus" class="text-emerald-400 font-semibold"></span>
+                </div>
+                <div id="playerVariantBar" class="flex flex-wrap gap-1.5"></div>
             </div>
+
+            <!-- Khung phát Video hoặc Audio -->
+            <div id="playerVideoWrap" class="aspect-video bg-black rounded-xl overflow-hidden flex items-center justify-center border border-slate-800">
+                <video id="videoElement" controls playsinline webkit-playsinline preload="auto" class="w-full h-full max-h-[52vh] object-contain"></video>
+            </div>
+
+            <div id="playerAudioWrap" class="hidden bg-gradient-to-br from-slate-950 via-teal-950/40 to-slate-950 border border-teal-500/30 rounded-xl p-6 space-y-4 text-center">
+                <div class="w-16 h-16 rounded-2xl bg-teal-500/20 border border-teal-400/30 text-teal-300 flex items-center justify-center text-2xl mx-auto shadow-lg shadow-teal-500/10">
+                    <i class="fa-solid fa-headphones"></i>
+                </div>
+                <div>
+                    <div id="audioPreviewTitle" class="font-bold text-white text-sm">Nghe thử bản nhạc MP3 đã tách</div>
+                    <div id="audioPreviewMeta" class="text-xs text-teal-300 mt-0.5">MP3 Chất Lượng Cao • Sẵn sàng tải về</div>
+                </div>
+                <audio id="audioElement" controls class="w-full max-w-xl mx-auto"></audio>
+            </div>
+
+            <!-- Thanh Tải Về Bản Đang Xem + Các Bản Phổ Biến -->
             <div class="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-2 pt-2 border-t border-slate-800">
-                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 flex-1">
-                    <a id="playerDlClean" href="#" download class="text-[11px] sm:text-xs text-white bg-emerald-600 hover:bg-emerald-500 py-2 px-2 rounded-lg flex items-center justify-center space-x-1 font-bold transition shadow-sm text-center active:scale-95" title="Tải video sạch gốc không logo">
-                        <i class="fa-solid fa-video"></i>
+                <a id="playerDlCurrent" href="#" download class="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-600 hover:to-teal-600 text-white text-xs font-extrabold flex items-center justify-center space-x-1.5 shadow-lg shadow-emerald-500/20 active:scale-95 transition">
+                    <i class="fa-solid fa-cloud-arrow-down"></i>
+                    <span id="playerDlCurrentLabel">Tải Bản Đang Xem Về Máy</span>
+                </a>
+
+                <div class="flex flex-wrap items-center gap-1.5 flex-1 justify-start sm:justify-center">
+                    <a id="playerDlClean" href="#" download class="text-[11px] text-white bg-slate-800 hover:bg-emerald-600 border border-slate-700 py-1.5 px-2.5 rounded-lg flex items-center space-x-1 font-semibold transition" title="Tải video sạch gốc không logo">
+                        <i class="fa-solid fa-video text-emerald-400"></i>
                         <span>Video Sạch</span>
                     </a>
-                    <a id="playerDlProcessed" href="#" download class="text-[11px] sm:text-xs text-white bg-purple-600 hover:bg-purple-500 py-2 px-2 rounded-lg flex items-center justify-center space-x-1 font-bold transition shadow-sm text-center active:scale-95" title="Tải video 9:16 đã lách bản quyền">
-                        <i class="fa-solid fa-wand-magic-sparkles"></i>
+                    <a id="playerDlProcessed" href="#" download class="text-[11px] text-white bg-slate-800 hover:bg-purple-600 border border-slate-700 py-1.5 px-2.5 rounded-lg flex items-center space-x-1 font-semibold transition" title="Tải video 9:16 đã lách bản quyền">
+                        <i class="fa-solid fa-wand-magic-sparkles text-purple-400"></i>
                         <span>Lách 9:16</span>
                     </a>
-                    <a id="playerDlCompressed" href="#" download class="text-[11px] sm:text-xs text-white bg-amber-600 hover:bg-amber-500 py-2 px-2 rounded-lg flex items-center justify-center space-x-1 font-bold transition shadow-sm text-center active:scale-95" title="Nén siêu nhẹ giảm 60-70% dung lượng gửi Zalo/Telegram">
-                        <i class="fa-solid fa-file-zipper"></i>
+                    <a id="playerDlWatermarked" href="#" download class="text-[11px] text-white bg-slate-800 hover:bg-pink-600 border border-slate-700 py-1.5 px-2.5 rounded-lg flex items-center space-x-1 font-semibold transition" title="Tải bản đã đóng dấu thương hiệu">
+                        <i class="fa-solid fa-stamp text-pink-400"></i>
+                        <span>Đã Đóng Dấu</span>
+                    </a>
+                    <a id="playerDlCompressed" href="#" download class="text-[11px] text-white bg-slate-800 hover:bg-amber-600 border border-slate-700 py-1.5 px-2.5 rounded-lg flex items-center space-x-1 font-semibold transition" title="Nén siêu nhẹ gửi Zalo/Telegram">
+                        <i class="fa-solid fa-file-zipper text-amber-400"></i>
                         <span>Nén Gọn</span>
                     </a>
-                    <a id="playerDlAudio" href="#" download class="text-[11px] sm:text-xs text-white bg-teal-600 hover:bg-teal-500 py-2 px-2 rounded-lg flex items-center justify-center space-x-1 font-bold transition shadow-sm text-center active:scale-95" title="Tách và tải file nhạc MP3 320k">
-                        <i class="fa-solid fa-music"></i>
+                    <a id="playerDlAudio" href="#" download class="text-[11px] text-white bg-slate-800 hover:bg-teal-600 border border-slate-700 py-1.5 px-2.5 rounded-lg flex items-center space-x-1 font-semibold transition" title="Tách và tải file nhạc MP3">
+                        <i class="fa-solid fa-music text-teal-400"></i>
                         <span>Tải MP3</span>
                     </a>
                 </div>
-                <div class="flex items-center space-x-1.5 pt-1">
-                    <button onclick="if(currentPreviewTaskId) { closePlayerModal(); openAiStudio(currentPreviewTaskId, 'anticopy'); }" class="flex-1 py-1.5 px-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 text-[11px] font-bold border border-rose-500/30 flex items-center justify-center space-x-1" title="Áp dụng bộ lọc lách bản quyền video & âm thanh">
-                        <i class="fa-solid fa-shield-halved"></i>
-                        <span>Lách Bản Quyền Siêu Cấp</span>
+
+                <div class="flex items-center justify-end space-x-2">
+                    <button type="button" onclick="togglePlayerCustomizer()" id="btnTogglePlayerEditor" class="px-3 py-1.5 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 text-indigo-300 border border-indigo-500/30 text-xs font-bold flex items-center space-x-1 transition">
+                        <i class="fa-solid fa-sliders"></i>
+                        <span>Tùy Chỉnh 4 Tính Năng</span>
                     </button>
-                    <button onclick="if(currentPreviewTaskId) { closePlayerModal(); openAiStudio(currentPreviewTaskId, 'separation'); }" class="flex-1 py-1.5 px-2 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-300 text-[11px] font-bold border border-teal-500/30 flex items-center justify-center space-x-1" title="Tách riêng biệt Beat Karaoke và Lời ca sĩ Vocal">
-                        <i class="fa-solid fa-music"></i>
-                        <span>Tách Beat & Vocal</span>
+                    <button onclick="openCurrentVideoFolder()" class="hidden sm:flex text-xs text-slate-300 hover:text-white bg-slate-800 border border-slate-700 px-2.5 py-1.5 rounded-lg items-center space-x-1" title="Mở thư mục máy tính">
+                        <i class="fa-regular fa-folder-open text-amber-400"></i>
+                    </button>
+                    <button onclick="closePlayerModal()" class="px-3 py-1.5 rounded-lg bg-slate-800 text-slate-300 hover:text-white text-xs font-semibold">Đóng</button>
+                </div>
+            </div>
+
+            <!-- Bảng Chỉnh Sửa Tùy Chỉnh Cho 4 Tính Năng -> Render & Xem Bản Đã Sửa Ngay -->
+            <div id="playerCustomizerSection" class="bg-slate-950/90 border border-indigo-500/30 rounded-xl p-3.5 space-y-3 text-xs">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                    <div class="font-bold text-indigo-300 flex items-center space-x-1.5">
+                        <i class="fa-solid fa-wand-magic-sparkles"></i>
+                        <span>Chỉnh Sửa Tùy Chỉnh &amp; Xem Trước Bản Đã Sửa (Tự lưu để tải về sau)</span>
+                    </div>
+                    <div class="flex items-center space-x-1.5">
+                        <button onclick="if(currentPreviewTaskId) { closePlayerModal(); openAiStudio(currentPreviewTaskId, 'anticopy'); }" class="py-1 px-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[11px] font-semibold border border-rose-500/30">
+                            <i class="fa-solid fa-shield-halved mr-1"></i>AI Anti-Copy &amp; Phụ Đề
+                        </button>
+                    </div>
+                </div>
+
+                <!-- 4 Tabs Tính Năng -->
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-800 font-semibold">
+                    <button type="button" id="pedBtnClean" onclick="switchPlayerEditTab('clean')" class="py-1.5 px-2 rounded-lg bg-slate-800 text-emerald-400 shadow flex items-center justify-center space-x-1">
+                        <i class="fa-solid fa-video"></i><span>Video Sạch / Nén</span>
+                    </button>
+                    <button type="button" id="pedBtnWatermarked" onclick="switchPlayerEditTab('watermarked')" class="py-1.5 px-2 rounded-lg text-slate-400 hover:text-white flex items-center justify-center space-x-1">
+                        <i class="fa-solid fa-stamp"></i><span>Đóng Dấu Bản Quyền</span>
+                    </button>
+                    <button type="button" id="pedBtnAudio" onclick="switchPlayerEditTab('audio')" class="py-1.5 px-2 rounded-lg text-slate-400 hover:text-white flex items-center justify-center space-x-1">
+                        <i class="fa-solid fa-music"></i><span>Tách Nhạc MP3</span>
+                    </button>
+                    <button type="button" id="pedBtnProcessed" onclick="switchPlayerEditTab('processed')" class="py-1.5 px-2 rounded-lg text-slate-400 hover:text-white flex items-center justify-center space-x-1">
+                        <i class="fa-solid fa-wand-magic-sparkles"></i><span>Lách 9:16 FFmpeg</span>
                     </button>
                 </div>
-                <div class="flex items-center justify-end space-x-2 pt-1 sm:pt-0">
-                    <button onclick="openCurrentVideoFolder()" class="hidden sm:flex text-xs text-slate-300 hover:text-white bg-slate-800 border border-slate-700 px-3 py-2 rounded-lg items-center space-x-1.5" title="Mở thư mục máy tính">
-                        <i class="fa-regular fa-folder-open text-amber-400"></i>
-                        <span>Mở thư mục</span>
-                    </button>
-                    <button onclick="closePlayerModal()" class="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 hover:text-white text-xs font-semibold">Đóng</button>
+
+                <!-- Progress Spinner khi đang Render bản xem trước -->
+                <div id="playerRenderProgress" class="hidden p-2.5 rounded-lg bg-indigo-500/15 border border-indigo-400/30 text-indigo-200 flex items-center justify-center space-x-2 font-semibold">
+                    <i class="fa-solid fa-spinner fa-spin text-indigo-400"></i>
+                    <span id="playerRenderProgressText">Đang xử lý bản chỉnh sửa bằng FFmpeg để xem trước...</span>
+                </div>
+
+                <!-- Tab 1: Video Sạch / Nén Gọn -->
+                <div id="pedTabClean" class="space-y-2.5">
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div>
+                            <label class="text-slate-400 block mb-1">Chế độ xuất:</label>
+                            <select id="pedCleanAction" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white font-semibold">
+                                <option value="compressed" selected>Tạo Bản Nén Gọn Siêu Nhẹ (Gửi Zalo/Tele)</option>
+                                <option value="clean">Xuất Bản Gốc Sạch Xóa Sạch Metadata</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Độ phân giải (Khi nén):</label>
+                            <select id="pedCompressHeight" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
+                                <option value="1080">1080p Full HD</option>
+                                <option value="720" selected>720p HD (Nhẹ &amp; Nét)</option>
+                                <option value="480">480p (Siêu Nhẹ)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Mức nén CRF:</label>
+                            <select id="pedCompressCrf" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
+                                <option value="23">23 (Chất lượng cao)</option>
+                                <option value="26" selected>26 (Cân bằng chuẩn)</option>
+                                <option value="29">29 (Giảm dung lượng tối đa)</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="flex justify-end">
+                        <button type="button" onclick="submitPlayerCustomEdit('clean_or_compress')" class="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold flex items-center space-x-1.5 shadow transition active:scale-95">
+                            <i class="fa-solid fa-play"></i><span>Áp Dụng &amp; Xem Bản Đã Chỉnh Sửa</span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Tab 2: Đóng Dấu Bản Quyền -->
+                <div id="pedTabWatermarked" class="hidden space-y-2.5">
+                    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                        <div>
+                            <label class="text-slate-400 block mb-1">Kiểu đóng dấu:</label>
+                            <select id="pedWmType" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-pink-300 font-semibold">
+                                <option value="text" selected>Chữ (Text)</option>
+                                <option value="image">Logo Ảnh (PNG)</option>
+                            </select>
+                        </div>
+                        <div class="col-span-1 sm:col-span-2">
+                            <label class="text-slate-400 block mb-1">Nội dung chữ / Tên kênh:</label>
+                            <input type="text" id="pedWmText" value="@PTH_Media" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white font-mono">
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Vị trí:</label>
+                            <select id="pedWmPos" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
+                                <option value="bottom_right" selected>Góc Dưới Phải</option>
+                                <option value="top_right">Góc Trên Phải</option>
+                                <option value="bottom_left">Góc Dưới Trái</option>
+                                <option value="top_left">Góc Trên Trái</option>
+                                <option value="center">Chính Giữa</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Cỡ chữ / Logo:</label>
+                            <select id="pedWmSize" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
+                                <option value="24|0.12">Nhỏ (24px / 12%)</option>
+                                <option value="36|0.20" selected>Vừa (36px / 20%)</option>
+                                <option value="48|0.28">Lớn (48px / 28%)</option>
+                                <option value="60|0.35">Rất Lớn (60px / 35%)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Màu chữ:</label>
+                            <select id="pedWmColor" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
+                                <option value="white" selected>Trắng Tinh</option>
+                                <option value="yellow">Vàng Nổi Bật</option>
+                                <option value="cyan">Xanh Cyan</option>
+                                <option value="red">Đỏ Nổi</option>
+                                <option value="green">Xanh Neon</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Độ mờ (<span id="pedWmOpLbl">85%</span>):</label>
+                            <input type="range" id="pedWmOpacity" min="15" max="100" value="85" oninput="document.getElementById('pedWmOpLbl').textContent=this.value+'%'" class="w-full accent-pink-500 mt-2">
+                        </div>
+                        <div class="flex items-end">
+                            <label class="w-full py-2 px-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 text-center cursor-pointer font-semibold truncate">
+                                <i class="fa-solid fa-upload text-pink-400 mr-1"></i>Up Logo PNG
+                                <input type="file" accept="image/*" class="hidden" onchange="uploadCustomLogoFile(this)">
+                            </label>
+                        </div>
+                    </div>
+                    <div class="flex justify-end space-x-2">
+                        <button type="button" onclick="openWatermarkModal(currentPreviewTaskId)" class="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-pink-300 font-semibold">
+                            Mở Bảng Xem Mẫu 2D
+                        </button>
+                        <button type="button" onclick="submitPlayerCustomEdit('watermarked')" class="px-4 py-2 rounded-xl bg-gradient-to-r from-pink-500 to-rose-600 hover:from-pink-600 hover:to-rose-700 text-white font-bold flex items-center space-x-1.5 shadow transition active:scale-95">
+                            <i class="fa-solid fa-stamp"></i><span>Đóng Dấu &amp; Xem Bản Đã Sửa</span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Tab 3: Tách Nhạc MP3 -->
+                <div id="pedTabAudio" class="hidden space-y-2.5">
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                        <div>
+                            <label class="text-slate-400 block mb-1">Chất lượng MP3:</label>
+                            <select id="pedAudioBitrate" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-teal-300 font-semibold">
+                                <option value="320k" selected>320 kbps (Studio Nét Nhất)</option>
+                                <option value="192k">192 kbps (Cân Bằng)</option>
+                                <option value="128k">128 kbps (Nhẹ Tiết Kiệm)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Tốc độ âm thanh:</label>
+                            <select id="pedAudioSpeed" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
+                                <option value="1.0" selected>1.00x (Chuẩn Gốc)</option>
+                                <option value="1.02">1.02x (Nhanh Nhẹ)</option>
+                                <option value="1.05">1.05x (Remix Nhanh)</option>
+                                <option value="0.95">0.95x (Slowed Chill)</option>
+                            </select>
+                        </div>
+                        <div class="flex items-end pb-1">
+                            <label class="inline-flex items-center space-x-2 text-slate-300 cursor-pointer">
+                                <input type="checkbox" id="pedAudioStripMeta" checked class="w-4 h-4 accent-teal-500">
+                                <span>Xóa thông tin bản quyền ID3</span>
+                            </label>
+                        </div>
+                    </div>
+                    <div class="flex justify-end">
+                        <button type="button" onclick="submitPlayerCustomEdit('audio')" class="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-500 text-white font-bold flex items-center space-x-1.5 shadow transition active:scale-95">
+                            <i class="fa-solid fa-headphones"></i><span>Tách MP3 &amp; Nghe Thử Ngay</span>
+                        </button>
+                    </div>
+                </div>
+
+                <!-- Tab 4: Lách Bản Quyền 9:16 FFmpeg -->
+                <div id="pedTabProcessed" class="hidden space-y-2.5">
+                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                        <div>
+                            <label class="text-slate-400 block mb-1">Khung hình xuất:</label>
+                            <select id="pedReupRes" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-purple-300 font-semibold">
+                                <option value="1080x1920" selected>Dọc 9:16 (1080×1920)</option>
+                                <option value="original">Giữ Tỉ Lệ Gốc</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Kiểu nền 9:16:</label>
+                            <select id="pedReupCrop" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
+                                <option value="blur" selected>Nền Mờ Nghệ Thuật</option>
+                                <option value="fill">Cắt Tràn Viền (Full)</option>
+                                <option value="black">Viền Đen Cinema</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Tốc độ (Đổi sóng âm):</label>
+                            <select id="pedReupSpeed" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
+                                <option value="1.00">1.00x (Không đổi tốc độ)</option>
+                                <option value="1.02" selected>1.02x (Chuẩn Lách Tự Nhiên)</option>
+                                <option value="1.04">1.04x (Mạnh)</option>
+                                <option value="1.06">1.06x (Tối Đa)</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="text-slate-400 block mb-1">Zoom đổi điểm ảnh:</label>
+                            <select id="pedReupZoom" class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white">
+                                <option value="1.00">1.00x (Giữ nguyên)</option>
+                                <option value="1.02" selected>1.02x (Nhẹ)</option>
+                                <option value="1.05">1.05x (Vừa)</option>
+                            </select>
+                        </div>
+                        <div class="flex items-end pb-1">
+                            <label class="inline-flex items-center space-x-1.5 text-slate-300 cursor-pointer">
+                                <input type="checkbox" id="pedReupMirror" class="w-4 h-4 accent-purple-500">
+                                <span>Lật Gương (Mirror)</span>
+                            </label>
+                        </div>
+                        <div class="flex items-end pb-1">
+                            <label class="inline-flex items-center space-x-1.5 text-slate-300 cursor-pointer">
+                                <input type="checkbox" id="pedReupIncludeWm" class="w-4 h-4 accent-pink-500">
+                                <span>Đóng dấu kèm Logo</span>
+                            </label>
+                        </div>
+                    </div>
+                    <div class="flex justify-end">
+                        <button type="button" onclick="submitPlayerCustomEdit('processed')" class="px-4 py-2 rounded-xl bg-gradient-to-r from-purple-500 to-indigo-600 hover:from-purple-600 hover:to-indigo-700 text-white font-bold flex items-center space-x-1.5 shadow transition active:scale-95">
+                            <i class="fa-solid fa-wand-magic-sparkles"></i><span>Render Lách 9:16 &amp; Xem Bản Đã Sửa</span>
+                        </button>
+                    </div>
                 </div>
             </div>
         </div>
@@ -988,14 +1351,28 @@
             <div class="flex items-center justify-between border-b border-slate-800 pb-3">
                 <div class="flex items-center space-x-2">
                     <i class="fa-solid fa-stamp text-pink-400 text-lg"></i>
-                    <h3 class="font-bold text-white text-base">Đóng Dấu Bản Quyền Thương Hiệu</h3>
+                    <div>
+                        <h3 class="font-bold text-white text-base">Đóng Dấu Bản Quyền Thương Hiệu</h3>
+                        <p id="wmModalSubtitle" class="text-[11px] text-slate-400">Tùy chỉnh chữ / logo PNG &amp; xem trước vị trí theo thời gian thực</p>
+                    </div>
                 </div>
                 <button onclick="closeModal('watermarkModal')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark text-lg"></i></button>
             </div>
 
             <input type="hidden" id="wmTaskId" value="">
 
-            <div class="space-y-4 text-xs">
+            <!-- Xem Trước Vị Trí & Độ Mờ Đóng Dấu Trực Tiếp -->
+            <div class="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-1.5">
+                <div class="flex items-center justify-between text-[11px]">
+                    <span class="text-pink-300 font-bold"><i class="fa-solid fa-eye mr-1"></i>Xem trước vị trí &amp; độ mờ trực tiếp:</span>
+                    <span class="text-slate-500">Thay đổi các nút bên dưới để xem ngay</span>
+                </div>
+                <div class="flex justify-center">
+                    <canvas id="wmPreviewCanvas" width="480" height="270" class="w-full max-w-[420px] rounded-lg border border-slate-800 bg-slate-900"></canvas>
+                </div>
+            </div>
+
+            <div class="space-y-3.5 text-xs">
                 <!-- Watermark Type Tabs: Text vs Logo Image -->
                 <div class="flex items-center space-x-2 bg-slate-950 p-1 rounded-xl border border-slate-800 font-semibold">
                     <button type="button" id="tabWmTextBtn" onclick="switchWmTab('text')" class="flex-1 py-2 rounded-lg bg-slate-800 text-pink-400 shadow transition flex items-center justify-center space-x-1.5">
@@ -1013,14 +1390,14 @@
                     <div class="space-y-1">
                         <label class="font-semibold text-slate-300">Nội dung chữ đóng dấu (Watermark Text):</label>
                         <div class="relative">
-                            <input type="text" id="wmTextInput" placeholder="Ví dụ: @pth_media_pro hoặc Kênh Giải Trí 24h" class="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-white font-semibold text-xs focus:outline-none focus:border-pink-500 font-mono" value="@PTH_Media">
+                            <input type="text" id="wmTextInput" oninput="renderWmPreviewCanvas()" placeholder="Ví dụ: @pth_media_pro hoặc Kênh Giải Trí 24h" class="w-full bg-slate-950 border border-slate-700 rounded-xl p-2.5 text-white font-semibold text-xs focus:outline-none focus:border-pink-500 font-mono" value="@PTH_Media">
                         </div>
                     </div>
 
                     <div class="grid grid-cols-2 gap-3">
                         <div>
                             <label class="font-semibold text-slate-300 block mb-1">Cỡ chữ (Font Size):</label>
-                            <select id="wmFontSize" class="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white font-medium">
+                            <select id="wmFontSize" onchange="renderWmPreviewCanvas()" class="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white font-medium">
                                 <option value="24">Nhỏ (24px)</option>
                                 <option value="36" selected>Vừa (36px - Khuyên Dùng)</option>
                                 <option value="48">Lớn (48px - Rõ Ràng)</option>
@@ -1029,7 +1406,7 @@
                         </div>
                         <div>
                             <label class="font-semibold text-slate-300 block mb-1">Màu chữ (Color):</label>
-                            <select id="wmFontColor" class="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white font-medium">
+                            <select id="wmFontColor" onchange="renderWmPreviewCanvas()" class="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white font-medium">
                                 <option value="white" selected>⚪ Trắng Tinh (Chuẩn)</option>
                                 <option value="yellow">🟡 Vàng Nổi Bật</option>
                                 <option value="cyan">🔵 Xanh Cyan Hiện Đại</option>
@@ -1043,20 +1420,34 @@
                 <!-- Image Logo Section -->
                 <div id="wmImageSection" class="space-y-3 hidden">
                     <div class="p-3 rounded-xl bg-slate-800/60 border border-slate-700 text-slate-300 space-y-2">
-                        <div class="flex items-center space-x-2">
-                            <i class="fa-solid fa-circle-info text-pink-400"></i>
-                            <span class="font-semibold">Logo Mặc Định:</span>
-                            <span class="text-[11px] text-emerald-400 font-bold">assets/logo.png (Đã sẵn sàng)</span>
+                        <div class="flex items-center justify-between gap-2">
+                            <div class="flex items-center space-x-2 min-w-0">
+                                <img id="wmLogoThumbImg" src="/api/watermark/logo-preview" alt="logo" class="w-8 h-8 rounded bg-slate-950 object-contain border border-slate-700 p-0.5" onerror="this.style.display='none'">
+                                <div class="min-w-0">
+                                    <div class="font-semibold text-white">Logo Đang Dùng:</div>
+                                    <div id="wmLogoFilenameText" class="text-[11px] text-emerald-400 font-bold truncate">assets/logo.png (Mặc định)</div>
+                                </div>
+                            </div>
+                            <div class="flex items-center space-x-1.5 flex-shrink-0">
+                                <label class="px-2.5 py-1.5 rounded-lg bg-pink-600 hover:bg-pink-500 text-white font-bold text-[11px] cursor-pointer transition">
+                                    <i class="fa-solid fa-upload mr-1"></i>Tải Logo Riêng
+                                    <input type="file" id="wmLogoFileInput" accept="image/*" class="hidden" onchange="uploadCustomLogoFile(this)">
+                                </label>
+                                <button type="button" id="btnResetCustomLogo" onclick="deleteCustomLogoFile()" class="hidden px-2 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-700 text-slate-300 border border-slate-700 text-[11px]" title="Quay về logo mặc định">
+                                    <i class="fa-solid fa-rotate-left"></i>
+                                </button>
+                            </div>
                         </div>
-                        <p class="text-[11px] text-slate-400">Logo thương hiệu với nền trong suốt sẽ được hòa trộn tinh tế vào khung hình video mà không che mất nội dung.</p>
+                        <p class="text-[11px] text-slate-400">Hỗ trợ PNG nền trong suốt, JPG hoặc WebP. Logo bạn tải lên được lưu lại để dùng cho mọi video sau.</p>
                     </div>
 
                     <div>
                         <label class="font-semibold text-slate-300 block mb-1">Kích thước logo so với video:</label>
-                        <select id="wmScaleFactor" class="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white font-medium">
+                        <select id="wmScaleFactor" onchange="renderWmPreviewCanvas()" class="w-full bg-slate-800 border border-slate-700 rounded-lg p-2 text-white font-medium">
                             <option value="0.12">Nhỏ (12% chiều rộng)</option>
                             <option value="0.20" selected>Vừa (20% chiều rộng - Khuyên dùng)</option>
                             <option value="0.30">Lớn (30% chiều rộng)</option>
+                            <option value="0.40">Rất Lớn (40% chiều rộng)</option>
                         </select>
                     </div>
                 </div>
@@ -1066,35 +1457,35 @@
                     <label class="font-semibold text-slate-300">Vị trí đóng dấu trên video:</label>
                     <div class="grid grid-cols-3 gap-2">
                         <label class="cursor-pointer">
-                            <input type="radio" name="wmPosition" value="top_left" class="sr-only peer">
+                            <input type="radio" name="wmPosition" value="top_left" onchange="renderWmPreviewCanvas()" class="sr-only peer">
                             <div class="p-2.5 rounded-xl border border-slate-700 bg-slate-950/60 peer-checked:bg-pink-500/20 peer-checked:border-pink-500 text-center text-slate-300 peer-checked:text-pink-300 transition">
                                 <i class="fa-solid fa-arrow-up-left text-sm mb-1 block"></i>
                                 <span class="text-[11px] font-semibold">Góc Trên Trái</span>
                             </div>
                         </label>
                         <label class="cursor-pointer">
-                            <input type="radio" name="wmPosition" value="center" class="sr-only peer">
+                            <input type="radio" name="wmPosition" value="center" onchange="renderWmPreviewCanvas()" class="sr-only peer">
                             <div class="p-2.5 rounded-xl border border-slate-700 bg-slate-950/60 peer-checked:bg-pink-500/20 peer-checked:border-pink-500 text-center text-slate-300 peer-checked:text-pink-300 transition">
                                 <i class="fa-solid fa-bullseye text-sm mb-1 block"></i>
                                 <span class="text-[11px] font-semibold">Chính Giữa</span>
                             </div>
                         </label>
                         <label class="cursor-pointer">
-                            <input type="radio" name="wmPosition" value="top_right" class="sr-only peer">
+                            <input type="radio" name="wmPosition" value="top_right" onchange="renderWmPreviewCanvas()" class="sr-only peer">
                             <div class="p-2.5 rounded-xl border border-slate-700 bg-slate-950/60 peer-checked:bg-pink-500/20 peer-checked:border-pink-500 text-center text-slate-300 peer-checked:text-pink-300 transition">
                                 <i class="fa-solid fa-arrow-up-right text-sm mb-1 block"></i>
                                 <span class="text-[11px] font-semibold">Góc Trên Phải</span>
                             </div>
                         </label>
                         <label class="cursor-pointer">
-                            <input type="radio" name="wmPosition" value="bottom_left" class="sr-only peer">
+                            <input type="radio" name="wmPosition" value="bottom_left" onchange="renderWmPreviewCanvas()" class="sr-only peer">
                             <div class="p-2.5 rounded-xl border border-slate-700 bg-slate-950/60 peer-checked:bg-pink-500/20 peer-checked:border-pink-500 text-center text-slate-300 peer-checked:text-pink-300 transition">
                                 <i class="fa-solid fa-arrow-down-left text-sm mb-1 block"></i>
                                 <span class="text-[11px] font-semibold">Góc Dưới Trái</span>
                             </div>
                         </label>
                         <label class="cursor-pointer col-span-2">
-                            <input type="radio" name="wmPosition" value="bottom_right" class="sr-only peer" checked>
+                            <input type="radio" name="wmPosition" value="bottom_right" onchange="renderWmPreviewCanvas()" class="sr-only peer" checked>
                             <div class="p-2.5 rounded-xl border border-slate-700 bg-slate-950/60 peer-checked:bg-pink-500/20 peer-checked:border-pink-500 text-center text-slate-300 peer-checked:text-pink-300 transition">
                                 <i class="fa-solid fa-arrow-down-right text-sm mb-1 block"></i>
                                 <span class="text-[11px] font-semibold">Góc Dưới Phải (Khuyên Dùng)</span>
@@ -1109,7 +1500,7 @@
                         <label class="font-semibold text-slate-300">Độ mờ / Trong suốt (Opacity):</label>
                         <span id="wmOpacityLabel" class="font-mono font-bold text-pink-400">85%</span>
                     </div>
-                    <input type="range" id="wmOpacitySlider" min="10" max="100" value="85" oninput="document.getElementById('wmOpacityLabel').textContent = this.value + '%'" class="w-full accent-pink-500 cursor-pointer">
+                    <input type="range" id="wmOpacitySlider" min="10" max="100" value="85" oninput="document.getElementById('wmOpacityLabel').textContent = this.value + '%'; renderWmPreviewCanvas();" class="w-full accent-pink-500 cursor-pointer">
                     <div class="flex justify-between text-[10px] text-slate-500 font-mono">
                         <span>10% (Rất Mờ)</span>
                         <span>50% (Bán Trong Suốt)</span>
@@ -1118,11 +1509,11 @@
                 </div>
             </div>
 
-            <div class="flex justify-end space-x-2 pt-3 border-t border-slate-800">
+            <div class="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-800">
                 <button onclick="closeModal('watermarkModal')" class="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 text-xs font-semibold">Đóng</button>
                 <button id="btnSubmitWatermark" onclick="submitCustomWatermark()" class="px-5 py-2 rounded-lg bg-gradient-to-r from-pink-500 to-rose-600 hover:from-pink-600 hover:to-rose-700 text-white text-xs font-bold shadow-lg shadow-pink-500/20 flex items-center space-x-1.5 transition active:scale-95">
                     <i class="fa-solid fa-stamp"></i>
-                    <span>Đóng Dấu Bản Quyền Ngay</span>
+                    <span id="btnSubmitWmLabel">Đóng Dấu &amp; Xem Trước Ngay</span>
                 </button>
             </div>
         </div>

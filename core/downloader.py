@@ -32,6 +32,8 @@ from core.bypass_engines import (
     download_youtube_cookie_free_waterfall,
     extract_youtube_playlist_cookie_free,
     download_facebook_cookie_free_waterfall,
+    download_telegram_public_post,
+    is_telegram_story_url,
     try_cnv_fetch_universal,
     extract_facebook_media_urls_from_html,
     verify_media_file,
@@ -1139,6 +1141,29 @@ def download_video_smart(
         if "private" in fb_err_msg.lower():
             raise Exception("Video Facebook này đang ở chế độ Riêng Tư (Bạn bè), không cho phép xem công khai.")
         raise Exception("Không thể tải video Facebook này. Hãy kiểm tra lại link hoặc đảm bảo video đang ở chế độ công khai!")
+
+    # 3b. TELEGRAM: Hỗ trợ video kênh công khai; giải thích rõ giới hạn với Story / Premium / noforwards
+    if platform == "telegram":
+        if is_telegram_story_url(cleaned_url):
+            raise Exception(
+                "Telegram không phát video/ảnh Story lên web công khai (link t.me/.../s/... chỉ mở thẻ hồ sơ). "
+                "Ngoài ra hệ thống không hỗ trợ vượt khóa Telegram Premium hoặc quyền chống tải (noforwards). "
+                "Hiện hỗ trợ tải video bài đăng kênh công khai (ví dụ: https://t.me/ten_kenh/123)."
+            )
+        try:
+            return download_telegram_public_post(
+                cleaned_url, task_id=task_id, format_type=format_type,
+                quality=quality, progress_callback=progress_callback,
+            )
+        except Exception as tg_err:
+            try:
+                return download_with_ytdlp_engine(
+                    cleaned_url, task_id=task_id, platform="telegram",
+                    format_type=format_type, quality=quality,
+                    progress_callback=progress_callback, use_cookies=False,
+                )
+            except Exception:
+                raise Exception(f"Không thể tải nội dung Telegram này: {str(tg_err)[:160]}")
 
     # 4. THREADS: Ưu tiên Engine chuyên dụng CDN + CnvFetch + yt-dlp
     if platform == "threads":

@@ -1177,3 +1177,52 @@ def download_facebook_cookie_free_waterfall(
                 errors.append(f"{name}: {str(e)[:80]}")
 
     raise Exception(" | ".join(errors[:3]) or "Không thể trích xuất video Facebook công khai")
+
+
+def is_telegram_story_url(url: str) -> bool:
+    """Nhận diện link Telegram Story dạng t.me/<username>/s/<story_id> hoặc t.me/c/<id>/s/<story_id>"""
+    return bool(re.search(r"(?:t\.me|telegram\.me|telegram\.dog)/(?:c/\d+/|[a-zA-Z0-9_]{3,}/)s/\d+", (url or "").strip(), re.I))
+
+
+def download_telegram_public_post(
+    url: str,
+    task_id: int,
+    format_type: str = "video",
+    quality: str = "1080p",
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    Trích xuất video từ bài đăng kênh Telegram CÔNG KHAI (https://t.me/<channel>/<post_id>)
+    thông qua widget nhúng chính thức (?embed=1&mode=tme). Không vượt khóa bảo vệ hay Premium.
+    """
+    if progress_callback:
+        progress_callback(15.0, "Đang đọc bài đăng Telegram công khai...")
+
+    m = re.search(r"(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?([a-zA-Z0-9_]{3,})/(\d+)", url.strip(), re.I)
+    if not m:
+        raise Exception("Đường dẫn bài đăng Telegram không hợp lệ")
+
+    channel, post_id = m.group(1), m.group(2)
+    embed_url = f"https://t.me/{channel}/{post_id}?embed=1&mode=tme"
+    r = creq.get(embed_url, impersonate="chrome124", timeout=15)
+    if r.status_code != 200:
+        raise Exception(f"Telegram embed trả về HTTP {r.status_code}")
+
+    vids = re.findall(r'<video[^>]+src=["\']([^"\']+)["\']', r.text)
+    if not vids:
+        vids = re.findall(r'https?://[^\s"\'<>]+\.mp4[^\s"\'<>]*', r.text)
+    if not vids:
+        raise Exception("Bài đăng Telegram này không chứa video công khai hoặc là kênh riêng tư.")
+
+    video_url = html_lib.unescape(vids[0])
+    author_m = re.search(r'class="tgme_widget_message_author_name"[^>]*>(.*?)</a>', r.text, re.S)
+    author = re.sub(r"<[^>]+>", "", author_m.group(1)).strip() if author_m else f"@{channel}"
+    text_m = re.search(r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', r.text, re.S)
+    desc = re.sub(r"<[^>]+>", " ", text_m.group(1)).strip() if text_m else ""
+    title = (desc[:70] if desc else f"Telegram_{channel}_{post_id}")
+
+    return _finalize_video_or_audio(
+        video_url, task_id, title, author, "", "telegram", format_type, quality,
+        headers={"Referer": "https://t.me/"},
+        progress_callback=progress_callback,
+    )

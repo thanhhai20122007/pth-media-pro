@@ -9,8 +9,8 @@ from core.database import (
     get_setting,
 )
 from core.downloader import download_video_smart
-from core.processor import apply_anti_duplicate_filter, apply_custom_watermark
-from core.config import PROCESSED_DIR, WATERMARKED_DIR
+from core.processor import apply_anti_duplicate_filter, apply_custom_watermark, extract_audio_mp3, compress_video
+from core.config import PROCESSED_DIR, WATERMARKED_DIR, AUDIOS_DIR, CUSTOM_LOGO_PATH
 
 
 class TaskWorker:
@@ -132,9 +132,13 @@ class TaskWorker:
                     })
 
                     res_setting = get_setting("target_resolution", "1080x1920")
+                    crop_setting = get_setting("reup_crop_mode", "blur")
+                    mirror_setting = bool(get_setting("reup_mirror", False))
+                    inc_wm_setting = bool(get_setting("reup_include_watermark", False))
                     speed_setting = float(get_setting("speed_factor", 1.02))
                     zoom_setting = float(get_setting("zoom_factor", 1.02))
                     blur_bg = bool(get_setting("blur_background", True))
+                    strip_meta = bool(get_setting("strip_metadata", True))
 
                     out_processed = os.path.join(PROCESSED_DIR, f"clean_{task_id}.mp4")
                     apply_anti_duplicate_filter(
@@ -143,12 +147,18 @@ class TaskWorker:
                         target_resolution=res_setting,
                         speed_factor=speed_setting,
                         zoom_factor=zoom_setting,
-                        blur_background=blur_bg
+                        blur_background=blur_bg,
+                        crop_mode=crop_setting,
+                        mirror=mirror_setting,
+                        include_watermark=inc_wm_setting,
+                        watermark_position=get_setting("watermark_position", "bottom_right"),
+                        watermark_opacity=float(get_setting("watermark_opacity", 0.85)),
+                        strip_metadata=strip_meta,
                     )
                     current_path = out_processed
 
                 # 3. XỬ LÝ ĐÓNG DẤU BẢN QUYỀN (NẾU CHỌN CHẾ ĐỘ 'Đóng Dấu Bản Quyền')
-                is_watermark = (format_type == "watermarked") or (bool(get_setting("auto_watermark", False)) and format_type != "video")
+                is_watermark = (format_type == "watermarked") or (bool(get_setting("auto_watermark", False)) and format_type != "video" and format_type != "audio")
                 if is_watermark and format_type != "audio" and current_path and os.path.exists(current_path):
                     update_task_progress(task_id, 75.0, speed="Đóng dấu", status="PROCESSING")
                     self.notify_ui("task_progress", {
@@ -166,7 +176,7 @@ class TaskWorker:
                     wm_font_size = int(get_setting("watermark_font_size", 36))
                     wm_font_color = get_setting("watermark_font_color", "white")
                     wm_scale = float(get_setting("watermark_scale", 0.20))
-                    wm_img = get_setting("watermark_image_path", None)
+                    wm_img = get_setting("watermark_image_path", None) or (CUSTOM_LOGO_PATH if os.path.exists(CUSTOM_LOGO_PATH) else None)
 
                     out_watermarked = os.path.join(WATERMARKED_DIR, f"wm_{task_id}.mp4")
                     apply_custom_watermark(
@@ -182,6 +192,31 @@ class TaskWorker:
                         scale_factor=wm_scale
                     )
                     current_path = out_watermarked
+
+                # 3b. ÁP DỤNG TÙY CHỈNH ÂM THANH MP3 (Bitrate / Tốc độ) NẾU CHỌN CHẾ ĐỘ AUDIO
+                if format_type == "audio" and current_path and os.path.exists(current_path):
+                    aud_bitrate = str(get_setting("audio_bitrate", "320k"))
+                    aud_speed = float(get_setting("audio_speed", 1.0))
+                    if aud_bitrate != "320k" or abs(aud_speed - 1.0) > 0.005 or not current_path.lower().endswith(".mp3"):
+                        out_mp3 = os.path.join(AUDIOS_DIR, f"clean_{task_id}.mp3")
+                        extract_audio_mp3(
+                            current_path,
+                            output_path=out_mp3,
+                            bitrate=aud_bitrate,
+                            speed_factor=aud_speed,
+                            strip_metadata=bool(get_setting("strip_metadata", True)),
+                        )
+                        current_path = out_mp3
+
+                # 3c. TẠO THÊM BẢN NÉN GỌN ZALO/TELE NẾU BẬT TỰ ĐỘNG NÉN Ở CHẾ ĐỘ VIDEO SẠCH
+                if format_type == "video" and bool(get_setting("auto_compress", False)) and current_path and os.path.exists(current_path):
+                    try:
+                        comp_path = os.path.join(PROCESSED_DIR, f"compressed_{task_id}.mp4")
+                        comp_crf = int(get_setting("compress_crf", 26))
+                        comp_h = int(get_setting("compress_height", 720))
+                        compress_video(current_path, output_path=comp_path, crf=comp_crf, target_height=comp_h)
+                    except Exception as comp_err:
+                        print(f"[Worker #{worker_id}] Tạo bản nén kèm theo bỏ qua ({comp_err})")
 
                 # 4. HOÀN TẤT TÁC VỤ
                 final_size = os.path.getsize(current_path) if os.path.exists(current_path) else file_size

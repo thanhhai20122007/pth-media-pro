@@ -1,9 +1,11 @@
 import sqlite3
 import json
 import os
+import re
+import glob
 import time
 from typing import Dict, List, Optional, Any
-from core.config import DB_PATH, DEFAULT_SETTINGS
+from core.config import DB_PATH, DEFAULT_SETTINGS, PROCESSED_DIR, WATERMARKED_DIR, AUDIOS_DIR
 
 
 def get_db():
@@ -41,6 +43,8 @@ def detect_platform(url: str) -> str:
         return "bilibili"
     if "capcut.com" in u:
         return "capcut"
+    if re.search(r"(?:^|//|\.)(?:t\.me|telegram\.me|telegram\.dog)(?:/|$)", u):
+        return "telegram"
     return "general"
 
 
@@ -254,7 +258,21 @@ def delete_task(task_id: int, delete_file: bool = False) -> bool:
         return False
 
     if delete_file:
-        for p in (task.get("raw_path"), task.get("final_path")):
+        candidates = [
+            task.get("raw_path"),
+            task.get("final_path"),
+            os.path.join(PROCESSED_DIR, f"clean_{task_id}.mp4"),
+            os.path.join(PROCESSED_DIR, f"watermarked_{task_id}.mp4"),
+            os.path.join(WATERMARKED_DIR, f"wm_{task_id}.mp4"),
+            os.path.join(PROCESSED_DIR, f"compressed_{task_id}.mp4"),
+            os.path.join(PROCESSED_DIR, f"captioned_{task_id}.mp4"),
+            os.path.join(PROCESSED_DIR, f"dubbed_{task_id}.mp4"),
+            os.path.join(PROCESSED_DIR, f"anticopy_{task_id}.mp4"),
+            os.path.join(AUDIOS_DIR, f"clean_{task_id}.mp3"),
+        ]
+        candidates.extend(glob.glob(os.path.join(AUDIOS_DIR, f"*_{task_id}.mp3")))
+        candidates.extend(glob.glob(os.path.join(AUDIOS_DIR, f"audio_{task_id}_*.mp3")))
+        for p in set(candidates):
             if p and os.path.exists(p):
                 try:
                     os.remove(p)

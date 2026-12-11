@@ -1,6 +1,8 @@
 import os
 import sys
 import re
+import glob
+import io
 import time
 import json
 import asyncio
@@ -21,7 +23,10 @@ from core.config import (
     VIDEOS_DIR,
     AUDIOS_DIR,
     PROCESSED_DIR,
+    WATERMARKED_DIR,
     COOKIE_FILE,
+    LOGO_PATH,
+    CUSTOM_LOGO_PATH,
     open_folder_in_explorer,
 )
 from core.database import (
@@ -35,7 +40,13 @@ from core.database import (
     set_setting,
     get_setting,
 )
-from core.processor import apply_anti_duplicate_filter, extract_audio_mp3, compress_video, apply_custom_watermark
+from core.processor import (
+    apply_anti_duplicate_filter,
+    extract_audio_mp3,
+    compress_video,
+    apply_custom_watermark,
+    remux_clean_video,
+)
 from core.downloader import sanitize_filename, extract_playlist_or_channel
 from core.ai_engine import (
     apply_ai_autocaptions,
@@ -105,7 +116,7 @@ def get_build_id() -> str:
 
 
 SERVER_BUILD_ID = get_build_id()
-APP_VERSION = "V3.4 ULTRA"
+APP_VERSION = "V3.5 ULTRA"
 
 
 @app.middleware("http")
@@ -263,6 +274,10 @@ class WatermarkRequest(BaseModel):
 class SettingsRequest(BaseModel):
     auto_clipboard: Optional[bool] = None
     anti_duplicate: Optional[bool] = None
+    auto_compress: Optional[bool] = None
+    compress_crf: Optional[int] = None
+    compress_height: Optional[int] = None
+    strip_metadata: Optional[bool] = None
     auto_watermark: Optional[bool] = None
     watermark_text: Optional[str] = None
     watermark_type: Optional[str] = None
@@ -270,14 +285,43 @@ class SettingsRequest(BaseModel):
     watermark_opacity: Optional[float] = None
     watermark_font_size: Optional[int] = None
     watermark_font_color: Optional[str] = None
+    watermark_scale: Optional[float] = None
+    watermark_image_path: Optional[str] = None
+    audio_bitrate: Optional[str] = None
+    audio_speed: Optional[float] = None
     download_mode: Optional[str] = None
     target_resolution: Optional[str] = None
+    reup_crop_mode: Optional[str] = None
+    reup_mirror: Optional[bool] = None
+    reup_include_watermark: Optional[bool] = None
     speed_factor: Optional[float] = None
     zoom_factor: Optional[float] = None
     blur_background: Optional[bool] = None
     watermark_enabled: Optional[bool] = None
     custom_hashtags: Optional[str] = None
     max_concurrent_downloads: Optional[int] = None
+
+
+class CustomRenderRequest(BaseModel):
+    mode: str  # clean | compressed | watermarked | audio | processed
+    strip_metadata: Optional[bool] = True
+    compress_height: Optional[int] = 720
+    compress_crf: Optional[int] = 26
+    watermark_type: Optional[str] = "text"
+    watermark_text: Optional[str] = "@PTH_Media"
+    position: Optional[str] = "bottom_right"
+    opacity: Optional[float] = 0.85
+    font_size: Optional[int] = 36
+    font_color: Optional[str] = "white"
+    scale_factor: Optional[float] = 0.20
+    audio_bitrate: Optional[str] = "320k"
+    audio_speed: Optional[float] = 1.0
+    target_resolution: Optional[str] = "1080x1920"
+    crop_mode: Optional[str] = "blur"
+    mirror: Optional[bool] = False
+    speed_factor: Optional[float] = 1.02
+    zoom_factor: Optional[float] = 1.02
+    include_watermark: Optional[bool] = False
 
 
 class OpenFolderRequest(BaseModel):
@@ -500,9 +544,346 @@ async def get_index():
     return HTMLResponse("<h1>PTH Media Pro - Đang tải giao diện...</h1>")
 
 
+def _is_audio_only_task(task: dict) -> bool:
+    raw = (task.get("raw_path") or "").lower()
+    if raw:
+        return raw.endswith((".mp3", ".m4a", ".wav", ".opus", ".aac"))
+    fin = (task.get("final_path") or "").lower()
+    return task.get("format_type") == "audio" and fin.endswith((".mp3", ".m4a", ".wav", ".opus", ".aac"))
+
+
+def _newest_existing(paths: List[Optional[str]]) -> Optional[str]:
+    existing = [p for p in paths if p and os.path.exists(p)]
+    if not existing:
+        return None
+    if len(existing) == 1:
+        return existing[0]
+    return max(existing, key=lambda p: os.path.getmtime(p))
+
+
+def _find_existing_variant_path(task: dict, variant: Optional[str]) -> Optional[str]:
+    """Tìm chính xác đường dẫn tệp theo từng phiên bản đã tạo của tác vụ"""
+    task_id = task["id"]
+    title = sanitize_filename(task.get("title") or f"video_{task_id}")
+    raw_path = task.get("raw_path")
+    final_path = task.get("final_path")
+
+    if not variant or variant == "default":
+        return _newest_existing([final_path, raw_path]) or final_path or raw_path
+
+    v = variant.lower().strip()
+    if v in ("clean", "raw"):
+        clean_nometa = os.path.join(PROCESSED_DIR, f"clean_nometa_{task_id}.mp4")
+        if os.path.exists(clean_nometa):
+            return clean_nometa
+        if raw_path and os.path.exists(raw_path):
+            return raw_path
+        if final_path and os.path.exists(final_path):
+            return final_path
+        return None
+
+    if v == "processed":
+        cands = [os.path.join(PROCESSED_DIR, f"clean_{task_id}.mp4")]
+        if final_path and "clean_" in os.path.basename(final_path) and final_path.endswith(".mp4"):
+            cands.append(final_path)
+        return _newest_existing(cands)
+
+    if v == "watermarked":
+        cands = [
+            os.path.join(WATERMARKED_DIR, f"wm_{task_id}.mp4"),
+            os.path.join(PROCESSED_DIR, f"watermarked_{task_id}.mp4"),
+        ]
+        if final_path and any(k in os.path.basename(final_path) for k in ("wm_", "watermarked_")):
+            cands.append(final_path)
+        return _newest_existing(cands)
+
+    if v == "compressed":
+        return _newest_existing([os.path.join(PROCESSED_DIR, f"compressed_{task_id}.mp4")])
+
+    if v == "audio":
+        cands = [
+            os.path.join(AUDIOS_DIR, f"clean_{task_id}.mp3"),
+            os.path.join(AUDIOS_DIR, f"{title}_{task_id}.mp3"),
+        ]
+        cands.extend(glob.glob(os.path.join(AUDIOS_DIR, f"audio_{task_id}_*.mp3")))
+        cands.extend(glob.glob(os.path.join(AUDIOS_DIR, f"*_{task_id}.mp3")))
+        if final_path and final_path.lower().endswith(".mp3"):
+            cands.append(final_path)
+        if raw_path and raw_path.lower().endswith(".mp3"):
+            cands.append(raw_path)
+        return _newest_existing(cands)
+
+    if v == "anticopy":
+        return _newest_existing([os.path.join(PROCESSED_DIR, f"anticopy_{task_id}.mp4")])
+
+    if v == "captioned":
+        return _newest_existing([os.path.join(PROCESSED_DIR, f"captioned_{task_id}.mp4")])
+
+    if v == "dubbed":
+        return _newest_existing([os.path.join(PROCESSED_DIR, f"dubbed_{task_id}.mp4")])
+
+    return _newest_existing([final_path, raw_path])
+
+
+_VARIANT_CATALOG = (
+    ("clean", "Video Sạch Gốc", "video"),
+    ("processed", "Lách 9:16 (FFmpeg)", "video"),
+    ("watermarked", "Đã Đóng Dấu", "video"),
+    ("audio", "Nhạc MP3", "audio"),
+    ("compressed", "Nén Gọn", "video"),
+    ("anticopy", "Anti-Copyright", "video"),
+    ("captioned", "Phụ Đề CapCut", "video"),
+    ("dubbed", "Lồng Tiếng AI", "video"),
+)
+
+
+def _get_task_variants(task: dict, include_missing: bool = True) -> List[dict]:
+    """Liệt kê các phiên bản (gốc + đã chỉnh sửa) của tác vụ kèm dung lượng & link xem/tải"""
+    task_id = task["id"]
+    audio_only = _is_audio_only_task(task)
+    items: List[dict] = []
+
+    for key, label, media_type in _VARIANT_CATALOG:
+        if audio_only and key in ("clean", "processed", "watermarked", "compressed", "anticopy", "captioned", "dubbed"):
+            continue
+        path = _find_existing_variant_path(task, key)
+        exists = bool(path and os.path.exists(path))
+        if not exists and not include_missing:
+            continue
+        size = os.path.getsize(path) if exists else 0
+        mtime = int(os.path.getmtime(path)) if exists else 0
+        items.append({
+            "key": key,
+            "label": label,
+            "media_type": media_type,
+            "exists": exists,
+            "file_size": size,
+            "mtime": mtime,
+            "stream_url": f"/media/stream/{task_id}?variant={key}&v={mtime}" if exists else None,
+            "download_url": f"/api/download/{task_id}?type={key}" if exists or key in ("clean", "processed", "compressed", "audio") else None,
+        })
+    return items
+
+
 @app.get("/api/tasks")
 async def api_get_tasks(limit: int = 50, status: Optional[str] = None, session_id: Optional[str] = None):
-    return {"tasks": get_tasks(limit=limit, status=status, session_id=session_id)}
+    tasks = get_tasks(limit=limit, status=status, session_id=session_id)
+    for t in tasks:
+        t["audio_only"] = _is_audio_only_task(t)
+        if t.get("status") in ("DONE", "READY"):
+            t["available_variants"] = _get_task_variants(t, include_missing=False)
+        else:
+            t["available_variants"] = []
+    return {"tasks": tasks}
+
+
+@app.get("/api/tasks/{task_id}/variants")
+async def api_get_task_variants(task_id: int):
+    task = get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ")
+    variants = _get_task_variants(task, include_missing=True)
+    audio_only = _is_audio_only_task(task)
+    default_v = "audio" if audio_only else (
+        next((k for k in ("watermarked", "processed", "clean") if any(v["key"] == k and v["exists"] and task.get("final_path") == _find_existing_variant_path(task, k) for v in variants)), None)
+        or next((v["key"] for v in variants if v["exists"]), "clean")
+    )
+    return {
+        "task_id": task_id,
+        "title": task.get("title") or f"Video #{task_id}",
+        "audio_only": audio_only,
+        "default_variant": default_v,
+        "variants": variants,
+    }
+
+
+@app.post("/api/tasks/{task_id}/render-custom")
+async def api_render_custom_variant(task_id: int, req: CustomRenderRequest):
+    """
+    Chỉnh sửa tùy chỉnh cho bất kỳ tính năng nào trong 4 chế độ (Video Sạch/Nén, Đóng Dấu, Tách MP3, Lách 9:16),
+    lưu bản đã chỉnh sửa ra đĩa để có thể xem trước ngay và tải về sau bất cứ lúc nào!
+    """
+    task = get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ")
+
+    raw_src = task.get("raw_path")
+    fin_src = task.get("final_path")
+    src_path = raw_src if (raw_src and os.path.exists(raw_src)) else fin_src
+    if not src_path or not os.path.exists(src_path):
+        raise HTTPException(status_code=400, detail="Không tìm thấy tệp gốc trên máy chủ để chỉnh sửa")
+
+    mode = (req.mode or "").lower().strip()
+    audio_only = _is_audio_only_task(task)
+    if audio_only and mode in ("clean", "compressed", "watermarked", "processed"):
+        raise HTTPException(status_code=400, detail="Tác vụ này chỉ có luồng âm thanh MP3, không thể chỉnh sửa hình ảnh video")
+
+    title = sanitize_filename(task.get("title") or f"video_{task_id}")
+    sid = task.get("session_id", "default")
+
+    def _run_render() -> Dict[str, object]:
+        if mode == "clean":
+            out_path = os.path.join(PROCESSED_DIR, f"clean_nometa_{task_id}.mp4")
+            remux_clean_video(src_path, out_path, strip_metadata=bool(req.strip_metadata))
+            return {"variant": "clean", "path": out_path, "label": "Video Sạch (Đã xóa Metadata)"}
+
+        if mode == "compressed":
+            out_path = os.path.join(PROCESSED_DIR, f"compressed_{task_id}.mp4")
+            crf = max(18, min(34, int(req.compress_crf or 26)))
+            h = max(360, min(1080, int(req.compress_height or 720)))
+            compress_video(src_path, output_path=out_path, crf=crf, target_height=h)
+            return {"variant": "compressed", "path": out_path, "label": f"Bản Nén Gọn ({h}p CRF {crf})"}
+
+        if mode == "watermarked":
+            out_path = os.path.join(WATERMARKED_DIR, f"wm_{task_id}.mp4")
+            wm_img = get_setting("watermark_image_path", None)
+            if not wm_img or not os.path.exists(str(wm_img)):
+                wm_img = CUSTOM_LOGO_PATH if os.path.exists(CUSTOM_LOGO_PATH) else LOGO_PATH
+            apply_custom_watermark(
+                input_path=src_path,
+                output_path=out_path,
+                watermark_type=req.watermark_type or "text",
+                watermark_text=req.watermark_text or "@PTH_Media",
+                watermark_image_path=wm_img,
+                position=req.position or "bottom_right",
+                opacity=req.opacity if req.opacity is not None else 0.85,
+                font_size=req.font_size or 36,
+                font_color=req.font_color or "white",
+                scale_factor=req.scale_factor or 0.20,
+            )
+            update_task(task_id, final_path=out_path, file_size=os.path.getsize(out_path), status="READY", speed="Đã đóng dấu", progress=100.0)
+            return {"variant": "watermarked", "path": out_path, "label": "Bản Đã Đóng Dấu"}
+
+        if mode == "audio":
+            out_path = os.path.join(AUDIOS_DIR, f"clean_{task_id}.mp3")
+            # Xóa bản MP3 cũ đặt tên theo title nếu có để luôn phát bản mới nhất vừa tùy chỉnh
+            alt_mp3 = os.path.join(AUDIOS_DIR, f"{title}_{task_id}.mp3")
+            if os.path.exists(alt_mp3) and os.path.abspath(alt_mp3) != os.path.abspath(out_path):
+                try:
+                    os.remove(alt_mp3)
+                except Exception:
+                    pass
+            extract_audio_mp3(
+                src_path,
+                output_path=out_path,
+                bitrate=req.audio_bitrate or "320k",
+                speed_factor=float(req.audio_speed or 1.0),
+                strip_metadata=bool(req.strip_metadata if req.strip_metadata is not None else True),
+            )
+            return {"variant": "audio", "path": out_path, "label": f"Bản MP3 ({req.audio_bitrate or '320k'})"}
+
+        if mode == "processed":
+            out_path = os.path.join(PROCESSED_DIR, f"clean_{task_id}.mp4")
+            wm_img = get_setting("watermark_image_path", None)
+            if not wm_img or not os.path.exists(str(wm_img)):
+                wm_img = CUSTOM_LOGO_PATH if os.path.exists(CUSTOM_LOGO_PATH) else LOGO_PATH
+            apply_anti_duplicate_filter(
+                input_path=src_path,
+                output_path=out_path,
+                target_resolution=req.target_resolution or "1080x1920",
+                speed_factor=float(req.speed_factor or 1.02),
+                zoom_factor=float(req.zoom_factor or 1.02),
+                blur_background=(req.crop_mode != "black"),
+                watermark_path=wm_img if req.include_watermark else None,
+                watermark_position=req.position or get_setting("watermark_position", "bottom_right"),
+                watermark_opacity=float(req.opacity if req.opacity is not None else get_setting("watermark_opacity", 0.85)),
+                crop_mode=req.crop_mode or "blur",
+                mirror=bool(req.mirror),
+                include_watermark=bool(req.include_watermark),
+                strip_metadata=bool(req.strip_metadata if req.strip_metadata is not None else True),
+            )
+            update_task(task_id, final_path=out_path, file_size=os.path.getsize(out_path), status="READY", speed="Đã lách 9:16", progress=100.0)
+            return {"variant": "processed", "path": out_path, "label": "Bản Đã Lách Bản Quyền"}
+
+        raise ValueError(f"Chế độ chỉnh sửa không hợp lệ: {mode}")
+
+    try:
+        res = await asyncio.to_thread(_run_render)
+        out_path = str(res["path"])
+        variant = str(res["variant"])
+        mtime = int(os.path.getmtime(out_path)) if os.path.exists(out_path) else int(time.time())
+        size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+        updated_task = get_task(task_id) or task
+        variants = _get_task_variants(updated_task, include_missing=True)
+        broadcast_sync({"event": "task_done", "session_id": sid, "data": {"id": task_id, "session_id": sid, "variant": variant}})
+        return {
+            "status": "success",
+            "variant": variant,
+            "label": res["label"],
+            "file_size": size,
+            "stream_url": f"/media/stream/{task_id}?variant={variant}&v={mtime}",
+            "download_url": f"/api/download/{task_id}?type={variant}",
+            "variants": variants,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Lỗi render bản chỉnh sửa: {str(e)[:200]}")
+
+
+@app.post("/api/watermark/upload-logo")
+async def api_upload_custom_logo(file: UploadFile = File(...)):
+    """Tải lên Logo PNG/JPG/WebP riêng của người dùng để đóng dấu vào video"""
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Tệp logo bị rỗng")
+    if len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Ảnh logo tối đa 10MB")
+    try:
+        from PIL import Image
+        img = Image.open(io.BytesIO(raw)).convert("RGBA")
+        if max(img.size) > 1024:
+            img.thumbnail((1024, 1024), Image.LANCZOS)
+        os.makedirs(os.path.dirname(CUSTOM_LOGO_PATH), exist_ok=True)
+        img.save(CUSTOM_LOGO_PATH, format="PNG")
+        set_setting("watermark_image_path", CUSTOM_LOGO_PATH)
+        return {
+            "status": "success",
+            "has_custom": True,
+            "width": img.size[0],
+            "height": img.size[1],
+            "preview_url": f"/api/watermark/logo-preview?t={int(time.time())}",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Không thể đọc tệp ảnh logo: {str(e)[:120]}")
+
+
+@app.get("/api/watermark/logo-info")
+async def api_get_logo_info():
+    has_custom = os.path.exists(CUSTOM_LOGO_PATH)
+    active = CUSTOM_LOGO_PATH if has_custom else (LOGO_PATH if os.path.exists(LOGO_PATH) else None)
+    mtime = int(os.path.getmtime(active)) if active else 0
+    return {
+        "has_custom": has_custom,
+        "has_any": bool(active),
+        "filename": "Logo riêng của bạn (PNG)" if has_custom else "assets/logo.png (Mặc định)",
+        "preview_url": f"/api/watermark/logo-preview?t={mtime}" if active else None,
+    }
+
+
+@app.get("/api/watermark/logo-preview")
+async def api_preview_logo():
+    active = CUSTOM_LOGO_PATH if os.path.exists(CUSTOM_LOGO_PATH) else LOGO_PATH
+    if not os.path.exists(active):
+        raise HTTPException(status_code=404, detail="Chưa có tệp logo")
+    return FileResponse(path=active, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/api/watermark/logo")
+async def api_delete_custom_logo():
+    if os.path.exists(CUSTOM_LOGO_PATH):
+        try:
+            os.remove(CUSTOM_LOGO_PATH)
+        except Exception:
+            pass
+    set_setting("watermark_image_path", "")
+    mtime = int(os.path.getmtime(LOGO_PATH)) if os.path.exists(LOGO_PATH) else 0
+    return {
+        "status": "success",
+        "has_custom": False,
+        "filename": "assets/logo.png (Mặc định)",
+        "preview_url": f"/api/watermark/logo-preview?t={mtime}" if os.path.exists(LOGO_PATH) else None,
+    }
 
 
 @app.post("/api/tasks")
@@ -918,12 +1299,16 @@ async def api_apply_watermark(req: WatermarkRequest, bg_tasks: BackgroundTasks):
                 update_task(req.task_id, speed=msg, progress=pct)
                 broadcast_sync({"event": "task_progress", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "progress": pct, "speed": msg}})
 
-            out_wm = os.path.join(PROCESSED_DIR, f"watermarked_{req.task_id}.mp4")
+            out_wm = os.path.join(WATERMARKED_DIR, f"wm_{req.task_id}.mp4")
+            wm_img = get_setting("watermark_image_path", None)
+            if not wm_img or not os.path.exists(str(wm_img)):
+                wm_img = CUSTOM_LOGO_PATH if os.path.exists(CUSTOM_LOGO_PATH) else LOGO_PATH
             apply_custom_watermark(
                 input_path=src_path,
                 output_path=out_wm,
                 watermark_type=req.watermark_type or "text",
                 watermark_text=req.watermark_text or "@PTH_Media",
+                watermark_image_path=wm_img,
                 position=req.position or "bottom_right",
                 opacity=req.opacity if req.opacity is not None else 0.85,
                 font_size=req.font_size or 36,
@@ -932,8 +1317,8 @@ async def api_apply_watermark(req: WatermarkRequest, bg_tasks: BackgroundTasks):
                 progress_callback=cb
             )
 
-            update_task(req.task_id, final_path=out_wm, speed="Đã đóng dấu", progress=100.0, status="DONE")
-            broadcast_sync({"event": "task_done", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "status": "DONE", "final_path": out_wm}})
+            update_task(req.task_id, final_path=out_wm, file_size=os.path.getsize(out_wm), speed="Đã đóng dấu", progress=100.0, status="READY")
+            broadcast_sync({"event": "task_done", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "status": "READY", "final_path": out_wm, "variant": "watermarked"}})
         except Exception as e:
             update_task(req.task_id, error_log=f"Lỗi đóng dấu: {str(e)[:150]}")
             broadcast_sync({"event": "task_error", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "error": str(e)[:150]}})
@@ -1123,21 +1508,21 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
     title = sanitize_filename(task.get("title") or f"video_{task_id}")
 
     if type == "audio":
-        # Tìm file mp3 đã tách
-        mp3_path = os.path.join(AUDIOS_DIR, f"{title}_{task_id}.mp3")
-        clean_mp3 = os.path.join(AUDIOS_DIR, f"clean_{task_id}.mp3")
-
-        if os.path.exists(mp3_path):
-            target_path = mp3_path
-        elif os.path.exists(clean_mp3):
-            target_path = clean_mp3
-        elif task.get("final_path") and task["final_path"].endswith(".mp3") and os.path.exists(task["final_path"]):
-            target_path = task["final_path"]
+        existing_mp3 = _find_existing_variant_path(task, "audio")
+        if existing_mp3:
+            target_path = existing_mp3
         else:
-            src_path = task.get("final_path") or task.get("raw_path")
+            mp3_path = os.path.join(AUDIOS_DIR, f"{title}_{task_id}.mp3")
+            src_path = task.get("raw_path") or task.get("final_path")
             if src_path and os.path.exists(src_path):
                 try:
-                    target_path = extract_audio_mp3(src_path, output_path=mp3_path)
+                    target_path = extract_audio_mp3(
+                        src_path,
+                        output_path=mp3_path,
+                        bitrate=str(get_setting("audio_bitrate", "320k")),
+                        speed_factor=float(get_setting("audio_speed", 1.0)),
+                        strip_metadata=bool(get_setting("strip_metadata", True)),
+                    )
                 except Exception as e:
                     raise HTTPException(status_code=500, detail=f"Lỗi tách MP3: {str(e)[:150]}")
             else:
@@ -1145,13 +1530,12 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
 
     elif type == "processed":
         # Video đã lách bản quyền 9:16
-        proc_path = os.path.join(PROCESSED_DIR, f"clean_{task_id}.mp4")
-        if os.path.exists(proc_path):
-            target_path = proc_path
-        elif task.get("final_path") and os.path.exists(task["final_path"]) and "clean_" in task["final_path"]:
-            target_path = task["final_path"]
+        existing_proc = _find_existing_variant_path(task, "processed")
+        if existing_proc:
+            target_path = existing_proc
         else:
-            # Chưa lách, render nhanh
+            # Chưa lách, render nhanh theo tùy chỉnh đã lưu
+            proc_path = os.path.join(PROCESSED_DIR, f"clean_{task_id}.mp4")
             src_path = task.get("raw_path") or task.get("final_path")
             if src_path and os.path.exists(src_path):
                 try:
@@ -1161,7 +1545,13 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
                         target_resolution=get_setting("target_resolution", "1080x1920"),
                         speed_factor=float(get_setting("speed_factor", 1.02)),
                         zoom_factor=float(get_setting("zoom_factor", 1.02)),
-                        blur_background=bool(get_setting("blur_background", True))
+                        blur_background=bool(get_setting("blur_background", True)),
+                        crop_mode=get_setting("reup_crop_mode", "blur"),
+                        mirror=bool(get_setting("reup_mirror", False)),
+                        include_watermark=bool(get_setting("reup_include_watermark", False)),
+                        watermark_position=get_setting("watermark_position", "bottom_right"),
+                        watermark_opacity=float(get_setting("watermark_opacity", 0.85)),
+                        strip_metadata=bool(get_setting("strip_metadata", True)),
                     )
                     update_task(task_id, final_path=proc_path, status="READY")
                     target_path = proc_path
@@ -1172,14 +1562,20 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
 
     elif type == "compressed":
         # Video nén siêu nhẹ tối ưu di động / Zalo
-        comp_path = os.path.join(PROCESSED_DIR, f"compressed_{task_id}.mp4")
-        if os.path.exists(comp_path):
-            target_path = comp_path
+        existing_comp = _find_existing_variant_path(task, "compressed")
+        if existing_comp:
+            target_path = existing_comp
         else:
+            comp_path = os.path.join(PROCESSED_DIR, f"compressed_{task_id}.mp4")
             src_path = task.get("raw_path") or task.get("final_path")
             if src_path and os.path.exists(src_path):
                 try:
-                    target_path = compress_video(src_path, output_path=comp_path)
+                    target_path = compress_video(
+                        src_path,
+                        output_path=comp_path,
+                        crf=int(get_setting("compress_crf", 28)),
+                        target_height=int(get_setting("compress_height", 720)),
+                    )
                 except Exception as e:
                     raise HTTPException(status_code=500, detail=f"Lỗi nén video: {str(e)[:150]}")
             else:
@@ -1229,16 +1625,37 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
                 raise HTTPException(status_code=404, detail="Không tìm thấy file nguồn để lách bản quyền")
 
     elif type == "watermarked":
-        wm_path = os.path.join(PROCESSED_DIR, f"watermarked_{task_id}.mp4")
-        if os.path.exists(wm_path):
-            target_path = wm_path
+        target_path = _find_existing_variant_path(task, "watermarked")
+        if not target_path:
+            out_wm = os.path.join(WATERMARKED_DIR, f"wm_{task_id}.mp4")
+            src_path = task.get("raw_path") or task.get("final_path")
+            if src_path and os.path.exists(src_path):
+                try:
+                    wm_img = get_setting("watermark_image_path", None)
+                    if not wm_img or not os.path.exists(str(wm_img)):
+                        wm_img = CUSTOM_LOGO_PATH if os.path.exists(CUSTOM_LOGO_PATH) else LOGO_PATH
+                    target_path = apply_custom_watermark(
+                        input_path=src_path,
+                        output_path=out_wm,
+                        watermark_type=get_setting("watermark_type", "text"),
+                        watermark_text=get_setting("watermark_text", "@PTH_Media"),
+                        watermark_image_path=wm_img,
+                        position=get_setting("watermark_position", "bottom_right"),
+                        opacity=float(get_setting("watermark_opacity", 0.85)),
+                        font_size=int(get_setting("watermark_font_size", 36)),
+                        font_color=get_setting("watermark_font_color", "white"),
+                        scale_factor=float(get_setting("watermark_scale", 0.20)),
+                    )
+                    update_task(task_id, final_path=target_path, status="READY")
+                except Exception as e:
+                    raise HTTPException(status_code=500, detail=f"Lỗi đóng dấu bản quyền: {str(e)[:150]}")
 
     elif type in ("clean", "raw"):
-        # Video sạch gốc không logo
-        target_path = task.get("raw_path") or task.get("final_path")
+        # Video sạch gốc không logo (ưu tiên bản đã xóa metadata nếu user vừa tạo)
+        target_path = _find_existing_variant_path(task, "clean")
     else:
-        # Mặc định lấy final_path hoặc raw_path
-        target_path = task.get("final_path") or task.get("raw_path")
+        # Mặc định lấy bản hoàn chỉnh mới nhất
+        target_path = _find_existing_variant_path(task, None)
 
     if not target_path or not os.path.exists(target_path):
         raise HTTPException(status_code=404, detail="Tệp không tồn tại trên hệ thống")
@@ -1543,14 +1960,14 @@ def stream_file_with_range(path: str, range_header: Optional[str] = None):
 
 
 @app.get("/media/stream/{task_id}")
-async def api_media_stream_by_id(task_id: int, range: Optional[str] = Header(None)):
-    """Phát video trực tiếp qua ID tác vụ cho iPhone / Android"""
+async def api_media_stream_by_id(task_id: int, variant: Optional[str] = None, range: Optional[str] = Header(None)):
+    """Phát video/audio trực tiếp theo phiên bản đã chỉnh sửa qua ID tác vụ (hỗ trợ Byte-Range 206 cho iPhone/Android)"""
     task = get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ")
-    path = task.get("final_path") or task.get("raw_path")
+    path = _find_existing_variant_path(task, variant)
     if not path or not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="Tệp video không tồn tại")
+        raise HTTPException(status_code=404, detail="Tệp phương tiện cho phiên bản này chưa được tạo hoặc đã bị xóa")
     return stream_file_with_range(path, range)
 
 
