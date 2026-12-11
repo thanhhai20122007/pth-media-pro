@@ -7,6 +7,7 @@ import html as html_lib
 import subprocess
 import threading
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, Any, Optional, List, Callable, Tuple
 
 import requests
@@ -85,22 +86,16 @@ def verify_media_file(path: str, require_video: bool = True, min_bytes: int = 12
             return False
 
 
-def download_stream_curl(
+def _download_single_stream_curl(
     url: str,
     output_path: str,
-    headers: Optional[Dict[str, str]] = None,
+    req_headers: Dict[str, str],
     progress_callback: Optional[Callable[[float, str], None]] = None,
     min_bytes: int = 12000,
     timeout: int = 900,
 ) -> bool:
-    """Tải luồng video/audio với TLS Chrome Impersonation (curl_cffi), kiểm tra MIME và dùng timeout tuple cho file dài"""
-    req_headers = {"User-Agent": CHROME_UA}
-    if headers:
-        req_headers.update(headers)
-
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
-    # curl_cffi coi int timeout là tổng thời gian cả tải -> dùng (connect=20s, read/total>=900s) để không cắt đứt video dài 15-60 phút
-    req_timeout = (20, max(int(timeout or 900), 900))
+    """Tải luồng đơn tốc độ cao (512KB buffer + Chrome TLS Impersonation)"""
+    req_timeout = (12, max(int(timeout or 900), 900))
     resp = creq.get(
         url,
         headers=req_headers,
@@ -123,7 +118,7 @@ def download_stream_curl(
     checked_head = False
 
     with open(output_path, "wb") as f:
-        for chunk in resp.iter_content(chunk_size=256 * 1024):
+        for chunk in resp.iter_content(chunk_size=512 * 1024):
             if not chunk:
                 continue
             if not checked_head:
@@ -134,7 +129,7 @@ def download_stream_curl(
             f.write(chunk)
             downloaded += len(chunk)
             now = time.time()
-            if progress_callback and (now - last_emit > 0.3):
+            if progress_callback and (now - last_emit > 0.25):
                 last_emit = now
                 elapsed = max(now - start_t, 0.001)
                 spd_str = f"{downloaded / elapsed / (1024 * 1024):.1f} MB/s"
@@ -152,13 +147,194 @@ def download_stream_curl(
     return True
 
 
+def download_stream_curl(
+    url: str,
+    output_path: str,
+    headers: Optional[Dict[str, str]] = None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+    min_bytes: int = 12000,
+    timeout: int = 900,
+) -> bool:
+    """
+    Tải đa luồng phân mảnh Range-HTTP tốc độ cao (6-10 luồng song song/file) với Chrome TLS Impersonation.
+    Tự động kiểm tra byte đầu & dung lượng: nếu server hỗ trợ 206 Partial Content >= 512KB sẽ chia nhiều
+    luồng tải đồng thời nhanh gấp nhiều lần; nếu không hỗ trợ Range sẽ tự chuyển sang luồng đơn Keep-Alive.
+    """
+    req_headers = {"User-Agent": CHROME_UA}
+    if headers:
+        req_headers.update(headers)
+
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    is_cloud = bool(os.environ.get("PORT") and sys.platform != "win32")
+
+    # Bước 1: Thăm dò nhanh 2KB đầu để vừa kiểm tra lỗi HTML/JSON, vừa đo kích thước & hỗ trợ đa luồng (206)
+    total_size = 0
+    supports_range = False
+    probe_url = url
+    try:
+        probe_headers = dict(req_headers)
+        probe_headers["Range"] = "bytes=0-2047"
+        pr = creq.get(
+            url,
+            headers=probe_headers,
+            impersonate="chrome124",
+            stream=True,
+            allow_redirects=True,
+            timeout=10,
+        )
+        ct = (pr.headers.get("content-type") or "").lower()
+        if "text/html" in ct or "application/json" in ct:
+            pr.close()
+            raise Exception(f"Phản hồi không phải tệp đa phương tiện ({ct})")
+        if getattr(pr, "url", None) and pr.url.startswith("http"):
+            probe_url = pr.url
+
+        head_bytes = b""
+        for ch in pr.iter_content(chunk_size=2048):
+            if ch:
+                head_bytes += ch
+                if len(head_bytes) >= 256:
+                    break
+        if head_bytes:
+            low = head_bytes[:256].lstrip().lower()
+            if low.startswith(b"<html") or low.startswith(b"<!doctype") or low.startswith(b'{"error'):
+                pr.close()
+                raise Exception("Luồng trả về trang HTML/JSON lỗi thay vì media")
+
+        if pr.status_code == 206:
+            cr = pr.headers.get("content-range") or ""
+            m_cr = re.search(r"/(\d+)$", cr.strip())
+            if m_cr:
+                total_size = int(m_cr.group(1))
+                supports_range = total_size >= 512 * 1024
+        pr.close()
+    except Exception as probe_err:
+        if "HTML/JSON" in str(probe_err) or "đa phương tiện" in str(probe_err):
+            raise
+        supports_range = False
+
+    # Bước 2: Nếu CDN hỗ trợ Range (>= 512KB) -> Tải đa luồng song song (6 luồng Cloud / 8-10 luồng PC)
+    if supports_range and total_size >= max(min_bytes, 512 * 1024):
+        num_segs = (10 if total_size >= 25 * 1024 * 1024 else 8) if not is_cloud else 6
+        seg_size = (total_size + num_segs - 1) // num_segs
+        ranges: List[Tuple[int, int]] = []
+        pos = 0
+        while pos < total_size:
+            end = min(pos + seg_size - 1, total_size - 1)
+            ranges.append((pos, end))
+            pos = end + 1
+
+        try:
+            with open(output_path, "wb") as f:
+                f.truncate(total_size)
+
+            write_lock = threading.Lock()
+            state = {"downloaded": 0, "start": time.time(), "last_emit": 0.0}
+            per_seg_timeout = (12, max(int(timeout or 900), 300))
+
+            with open(output_path, "r+b") as out_f:
+                def _fetch_segment(seg_range: Tuple[int, int]):
+                    s_start, s_end = seg_range
+                    expected = (s_end - s_start) + 1
+                    cur = s_start
+                    sess = creq.Session(impersonate="chrome124")
+                    try:
+                        for attempt in range(3):
+                            if cur > s_end:
+                                return
+                            h = dict(req_headers)
+                            h["Range"] = f"bytes={cur}-{s_end}"
+                            try:
+                                resp = sess.get(probe_url, headers=h, stream=True, timeout=per_seg_timeout)
+                                if resp.status_code not in (200, 206):
+                                    resp.close()
+                                    if attempt == 2:
+                                        raise Exception(f"HTTP {resp.status_code} on range {cur}-{s_end}")
+                                    time.sleep(0.25)
+                                    continue
+                                # Nếu server bất ngờ trả full 200 ở offset 0 -> hủy segmented, dùng single-stream
+                                if resp.status_code == 200 and cur > 0:
+                                    resp.close()
+                                    raise Exception("Server ignored Range mid-transfer")
+
+                                buf = bytearray()
+                                buf_start = cur
+                                for chunk in resp.iter_content(chunk_size=128 * 1024):
+                                    if not chunk:
+                                        continue
+                                    remain = (s_end - cur) + 1
+                                    if remain <= 0:
+                                        break
+                                    piece = chunk[:remain] if len(chunk) > remain else chunk
+                                    buf.extend(piece)
+                                    cur += len(piece)
+                                    if len(buf) >= 256 * 1024 or cur > s_end:
+                                        data_bytes = bytes(buf)
+                                        with write_lock:
+                                            out_f.seek(buf_start)
+                                            out_f.write(data_bytes)
+                                            state["downloaded"] += len(data_bytes)
+                                            now = time.time()
+                                            if progress_callback and (now - state["last_emit"] > 0.25):
+                                                state["last_emit"] = now
+                                                el = max(now - state["start"], 0.001)
+                                                spd = f"⚡{len(ranges)}T {state['downloaded'] / el / (1024 * 1024):.1f} MB/s"
+                                                pct = (state["downloaded"] / total_size) * 100.0
+                                                progress_callback(min(pct, 96.0), spd)
+                                        buf.clear()
+                                        buf_start = cur
+                                if buf:
+                                    data_bytes = bytes(buf)
+                                    with write_lock:
+                                        out_f.seek(buf_start)
+                                        out_f.write(data_bytes)
+                                        state["downloaded"] += len(data_bytes)
+                                    buf.clear()
+                                resp.close()
+                                if cur > s_end:
+                                    return
+                            except Exception:
+                                if attempt == 2:
+                                    raise
+                                time.sleep(0.3)
+
+                        if (cur - s_start) < expected:
+                            raise Exception(f"Segment incomplete: {cur - s_start}/{expected}")
+                    finally:
+                        try:
+                            sess.close()
+                        except Exception:
+                            pass
+
+                with ThreadPoolExecutor(max_workers=len(ranges)) as ex:
+                    futs = [ex.submit(_fetch_segment, rg) for rg in ranges]
+                    for fut in as_completed(futs):
+                        fut.result()
+
+            if os.path.exists(output_path) and os.path.getsize(output_path) == total_size and total_size >= min_bytes:
+                return True
+        except Exception as seg_err:
+            print(f"[TurboDL] Đa luồng Range chuyển sang luồng đơn ({str(seg_err)[:80]})")
+            _cleanup_paths(output_path)
+
+    # Bước 3: Fallback luồng đơn Keep-Alive sạch
+    return _download_single_stream_curl(
+        url,
+        output_path,
+        req_headers,
+        progress_callback=progress_callback,
+        min_bytes=min_bytes,
+        timeout=timeout,
+    )
+
+
 def _check_stream_reachable(url: str, headers: Optional[Dict[str, str]] = None) -> bool:
     """Kiểm tra nhanh xem URL CDN có cho phép tải về (200/206) và thực sự trả media (không tải cả file)"""
     req_headers = {"User-Agent": CHROME_UA, "Range": "bytes=0-1024"}
     if headers:
         req_headers.update(headers)
     try:
-        r = creq.get(url, headers=req_headers, impersonate="chrome124", stream=True, timeout=8)
+        r = creq.get(url, headers=req_headers, impersonate="chrome124", stream=True, timeout=6)
         ct = (r.headers.get("content-type") or "").lower()
         ok = False
         if r.status_code in (200, 206) and "text/html" not in ct and "application/json" not in ct:
@@ -171,6 +347,29 @@ def _check_stream_reachable(url: str, headers: Optional[Dict[str, str]] = None) 
         return ok
     except Exception:
         return False
+
+
+def _pick_first_reachable_url(
+    candidates: List[str],
+    headers: Optional[Dict[str, str]] = None,
+    max_workers: int = 6,
+) -> Optional[str]:
+    """Kiểm tra ĐỒNG THỜI tất cả ứng viên CDN và trả về ứng viên hợp lệ ưu tiên cao nhất trong ~0.4s"""
+    cleaned = [u for u in candidates if isinstance(u, str) and u.startswith("http")]
+    if not cleaned:
+        return None
+    if len(cleaned) == 1:
+        return cleaned[0] if _check_stream_reachable(cleaned[0], headers=headers) else None
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(cleaned))) as ex:
+        futs = [ex.submit(_check_stream_reachable, u, headers) for u in cleaned]
+        for u, fut in zip(cleaned, futs):
+            try:
+                if fut.result(timeout=7):
+                    return u
+            except Exception:
+                continue
+    return None
 
 
 def _merge_av_ffmpeg(video_path: str, audio_path: str, output_path: str) -> str:
@@ -335,12 +534,19 @@ def _yt_try_clipto(
 
     out_mp4 = os.path.join(VIDEOS_DIR, f"video_{task_id}_{clean_name}.mp4")
 
-    for v in video_candidates:
-        v_url = v["url"]
-        if not _check_stream_reachable(v_url):
-            continue
-        if v.get("is_audio"):
-            download_stream_curl(v_url, out_mp4, progress_callback=progress_callback, timeout=900)
+    # Thăm dò SONG SONG tất cả ứng viên video & audio để chọn luồng hoạt động nhanh nhất trong ~0.4s
+    v_urls = [v["url"] for v in video_candidates]
+    a_urls = [a["url"] for a in auds[:3]]
+    with ThreadPoolExecutor(max_workers=2) as probe_ex:
+        fut_v = probe_ex.submit(_pick_first_reachable_url, v_urls)
+        fut_a = probe_ex.submit(_pick_first_reachable_url, a_urls) if a_urls else None
+        chosen_v_url = fut_v.result()
+        chosen_a_url = fut_a.result() if fut_a else None
+
+    if chosen_v_url:
+        chosen_v = next((v for v in video_candidates if v["url"] == chosen_v_url), {})
+        if chosen_v.get("is_audio"):
+            download_stream_curl(chosen_v_url, out_mp4, progress_callback=progress_callback, timeout=900)
             if verify_media_file(out_mp4, require_video=True):
                 if progress_callback:
                     progress_callback(100.0, "Hoàn tất")
@@ -350,69 +556,68 @@ def _yt_try_clipto(
                     "file_size": os.path.getsize(out_mp4), "platform": "youtube",
                 }
             _cleanup_paths(out_mp4)
-        else:
-            for a in auds[:2]:
-                if not _check_stream_reachable(a["url"]):
-                    continue
-                tmp_v = os.path.join(VIDEOS_DIR, f"tmp_clpv_{task_id}.mp4")
-                tmp_a = os.path.join(VIDEOS_DIR, f"tmp_clpa_{task_id}.m4a")
-                try:
-                    download_stream_curl(v_url, tmp_v, progress_callback=progress_callback, timeout=900)
-                    if progress_callback:
-                        progress_callback(88.0, "Đang tải âm thanh gốc...")
-                    download_stream_curl(a["url"], tmp_a, min_bytes=5000, timeout=300)
-                    if progress_callback:
-                        progress_callback(94.0, "Đang ghép video Full HD...")
-                    _merge_av_ffmpeg(tmp_v, tmp_a, out_mp4)
-                    if progress_callback:
-                        progress_callback(100.0, "Hoàn tất")
-                    return {
-                        "title": title, "author": author, "thumbnail": thumbnail,
-                        "duration": duration, "file_path": out_mp4,
-                        "file_size": os.path.getsize(out_mp4), "platform": "youtube",
-                    }
-                except Exception:
-                    continue
-                finally:
-                    _cleanup_paths(tmp_v, tmp_a)
+        elif chosen_a_url:
+            tmp_v = os.path.join(VIDEOS_DIR, f"tmp_clpv_{task_id}.mp4")
+            tmp_a = os.path.join(VIDEOS_DIR, f"tmp_clpa_{task_id}.m4a")
+            try:
+                # Tải ĐỒNG THỜI luồng Video + Audio trên 2 pool đa luồng song song!
+                with ThreadPoolExecutor(max_workers=2) as dl_ex:
+                    fv = dl_ex.submit(download_stream_curl, chosen_v_url, tmp_v, None, progress_callback, 12000, 900)
+                    fa = dl_ex.submit(download_stream_curl, chosen_a_url, tmp_a, None, None, 5000, 300)
+                    fv.result()
+                    fa.result()
+                if progress_callback:
+                    progress_callback(94.0, "Đang ghép video Full HD...")
+                _merge_av_ffmpeg(tmp_v, tmp_a, out_mp4)
+                if progress_callback:
+                    progress_callback(100.0, "Hoàn tất")
+                return {
+                    "title": title, "author": author, "thumbnail": thumbnail,
+                    "duration": duration, "file_path": out_mp4,
+                    "file_size": os.path.getsize(out_mp4), "platform": "youtube",
+                }
+            finally:
+                _cleanup_paths(tmp_v, tmp_a)
 
     raise Exception("Clipto video stream không thể truy cập trực tiếp từ IP máy chủ")
 
 
 def _get_invidious_instances() -> List[str]:
-    """Lấy và cache danh sách các node Invidious đang hoạt động từ api.invidious.io + instances.md"""
+    """Lấy và cache song song danh sách các node Invidious đang hoạt động"""
     now = time.time()
     if now - _INVIDIOUS_CACHE["fetched_at"] < 1800 and _INVIDIOUS_CACHE["instances"]:
         return _INVIDIOUS_CACHE["instances"]
 
     discovered = list(DEFAULT_INVIDIOUS_INSTANCES)
-    try:
-        ri = requests.get("https://api.invidious.io/instances.json?sort_by=health", timeout=5)
+
+    def _from_api():
+        out = []
+        ri = requests.get("https://api.invidious.io/instances.json?sort_by=health", timeout=4)
         if ri.status_code == 200:
             for row in ri.json():
                 dom, info = row[0], row[1]
                 if info.get("type") == "https":
-                    u = (info.get("uri") or f"https://{dom}").rstrip("/")
+                    out.append((info.get("uri") or f"https://{dom}").rstrip("/"))
+        return out
+
+    def _from_md():
+        out = []
+        r = requests.get("https://raw.githubusercontent.com/iv-org/documentation/master/docs/instances.md", timeout=4)
+        if r.status_code == 200:
+            for h in re.findall(r"https://[a-zA-Z0-9.-]+", r.text):
+                h = h.rstrip("/")
+                if not any(bad in h for bad in ("github", "wikipedia", "invidious.io", "uptime.", "api.invidious", "git.", "docs.", "matrix.", ".ygg")):
+                    out.append(h)
+        return out
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        for fut in (ex.submit(_from_api), ex.submit(_from_md)):
+            try:
+                for u in fut.result(timeout=5):
                     if u not in discovered:
                         discovered.append(u)
-    except Exception:
-        pass
-
-    try:
-        r = requests.get(
-            "https://raw.githubusercontent.com/iv-org/documentation/master/docs/instances.md",
-            timeout=5,
-        )
-        if r.status_code == 200:
-            hosts = re.findall(r"https://[a-zA-Z0-9.-]+", r.text)
-            for h in hosts:
-                h = h.rstrip("/")
-                if h not in discovered and not any(
-                    bad in h for bad in ("github", "wikipedia", "invidious.io", "uptime.", "api.invidious", "git.", "docs.", "matrix.", ".ygg")
-                ):
-                    discovered.append(h)
-    except Exception:
-        pass
+            except Exception:
+                pass
 
     _INVIDIOUS_CACHE["instances"] = discovered
     _INVIDIOUS_CACHE["fetched_at"] = now
@@ -432,25 +637,38 @@ def _yt_try_invidious(
 ) -> Dict[str, Any]:
     """
     Tầng YouTube Invidious Proxy (?local=true):
-    Tải video & audio qua Proxy của node Invidious (miễn nhiễm 100% chặn IP Cloud/AWS HTTP 429).
+    Thăm dò ĐỒNG THỜI cụm node Proxy + tải song song Video & Audio đa luồng.
     """
     if progress_callback:
         progress_callback(16.0, "Kết nối cụm máy chủ Proxy YouTube...")
 
-    instances = _get_invidious_instances()
+    instances = _get_invidious_instances()[:6]
     last_err = None
 
-    for inst in instances[:8]:
-        try:
-            r = creq.get(f"{inst}/api/v1/videos/{vid}", impersonate="chrome124", timeout=5)
-            if r.status_code != 200 or "application/json" not in (r.headers.get("content-type") or "").lower():
-                continue
-            data = r.json()
-            afs = data.get("adaptiveFormats", [])
-            fs = data.get("formatStreams", [])
-            if not afs and not fs:
+    def _probe_node(inst: str):
+        r = creq.get(f"{inst}/api/v1/videos/{vid}", impersonate="chrome124", timeout=4.5)
+        if r.status_code != 200 or "application/json" not in (r.headers.get("content-type") or "").lower():
+            return None
+        d = r.json()
+        if not d.get("adaptiveFormats") and not d.get("formatStreams"):
+            return None
+        return (inst, d)
+
+    healthy_nodes: List[Tuple[str, dict]] = []
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(instances)))) as probe_ex:
+        futs = [probe_ex.submit(_probe_node, inst) for inst in instances]
+        for fut in as_completed(futs):
+            try:
+                res = fut.result()
+                if res:
+                    healthy_nodes.append(res)
+            except Exception:
                 continue
 
+    for inst, data in healthy_nodes:
+        try:
+            afs = data.get("adaptiveFormats", [])
+            fs = data.get("formatStreams", [])
             title = data.get("title") or f"YouTube_{vid}"
             author = data.get("author") or "YouTube"
             thumbs = data.get("videoThumbnails") or []
@@ -486,7 +704,6 @@ def _yt_try_invidious(
             all_vids = mp4_vids or [f for f in afs if "video/" in (f.get("type") or "") and f.get("itag")]
             within = [f for f in all_vids if 0 < _parse_resolution_height(f) <= max_h]
             v_pool = within or all_vids
-            # Ưu tiên H.264 (avc1) để phát mượt trên mọi trình duyệt iOS/Android và stream-copy không lỗi
             v_pool.sort(
                 key=lambda f: (
                     _parse_resolution_height(f),
@@ -502,19 +719,18 @@ def _yt_try_invidious(
             out_mp4 = os.path.join(VIDEOS_DIR, f"video_{task_id}_{clean_name}.mp4")
 
             if v_pool and auds:
-                for v_best in v_pool[:2]:
-                    v_url = f"{inst}/latest_version?id={vid}&itag={v_best['itag']}&local=true"
-                    a_best = auds[0]
-                    a_url = f"{inst}/latest_version?id={vid}&itag={a_best['itag']}&local=true"
-                    if not _check_stream_reachable(v_url):
-                        continue
+                v_cands = [f"{inst}/latest_version?id={vid}&itag={vb['itag']}&local=true" for vb in v_pool[:2]]
+                v_url = _pick_first_reachable_url(v_cands)
+                a_url = f"{inst}/latest_version?id={vid}&itag={auds[0]['itag']}&local=true"
+                if v_url:
                     tmp_v = os.path.join(VIDEOS_DIR, f"tmp_invv_{task_id}.mp4")
                     tmp_a = os.path.join(VIDEOS_DIR, f"tmp_inva_{task_id}.m4a")
                     try:
-                        download_stream_curl(v_url, tmp_v, progress_callback=progress_callback, timeout=900)
-                        if progress_callback:
-                            progress_callback(88.0, "Đang đồng bộ âm thanh...")
-                        download_stream_curl(a_url, tmp_a, min_bytes=5000, timeout=300)
+                        with ThreadPoolExecutor(max_workers=2) as dl_ex:
+                            fv = dl_ex.submit(download_stream_curl, v_url, tmp_v, None, progress_callback, 12000, 900)
+                            fa = dl_ex.submit(download_stream_curl, a_url, tmp_a, None, None, 5000, 300)
+                            fv.result()
+                            fa.result()
                         if progress_callback:
                             progress_callback(95.0, "Đang ghép video HD...")
                         _merge_av_ffmpeg(tmp_v, tmp_a, out_mp4)
@@ -982,7 +1198,7 @@ def _fb_try_plugin_embed(
     mobile_url = re.sub(r"https?://(?:www\.|web\.)?facebook\.com", "https://m.facebook.com", url)
 
     def _fetch_embed():
-        r = creq.get(embed_url, headers={"Accept-Language": "en-US,en;q=0.9"}, impersonate="chrome124", timeout=12)
+        r = creq.get(embed_url, headers={"Accept-Language": "en-US,en;q=0.9"}, impersonate="chrome124", timeout=8)
         return r.text if (r.status_code == 200 and len(r.text) > 5000) else ""
 
     def _fetch_mobile():
@@ -994,43 +1210,57 @@ def _fb_try_plugin_embed(
             },
             impersonate="chrome124",
             allow_redirects=True,
-            timeout=12,
+            timeout=8,
         )
         return "" if "login" in (rm.url or "").lower() else (rm.text if rm.status_code == 200 else "")
 
     def _fetch_direct():
-        rd = creq.get(url, headers={"Accept-Language": "en-US,en;q=0.9"}, impersonate="chrome124", allow_redirects=True, timeout=12)
+        rd = creq.get(url, headers={"Accept-Language": "en-US,en;q=0.9"}, impersonate="chrome124", allow_redirects=True, timeout=8)
         return "" if "login" in (rd.url or "").lower() else (rd.text if rd.status_code == 200 else "")
 
     def _fetch_jina():
-        rj = requests.get(f"https://r.jina.ai/{embed_url}", headers={"x-respond-with": "html"}, timeout=15)
+        rj = requests.get(f"https://r.jina.ai/{embed_url}", headers={"x-respond-with": "html"}, timeout=12)
         return rj.text if (rj.status_code == 200 and len(rj.text) > 5000) else ""
 
-    for fetcher in (_fetch_embed, _fetch_mobile, _fetch_direct, _fetch_jina):
-        try:
-            raw_html = fetcher()
-        except Exception:
-            continue
+    def _try_parse_html(raw_html: str):
         if not raw_html:
-            continue
+            return None
         parsed = extract_facebook_media_urls_from_html(raw_html, prefer_720=(quality == "720p"))
         candidates = parsed["videos"]
         if not candidates:
-            continue
-
+            return None
         t_m = re.search(r"<title>(.*?)</title>", raw_html, re.DOTALL)
         title = html_lib.unescape(t_m.group(1)).replace("| Facebook", "").strip() if t_m else f"Facebook_{task_id}"
         title = re.sub(r"\s+", " ", title).strip() or f"Facebook_{task_id}"
         if any(bad in title.lower() for bad in ("discover popular videos", "log in", "log into facebook")):
-            continue
+            return None
+        chosen = _pick_first_reachable_url(candidates[:5])
+        if chosen:
+            return (chosen, title)
+        return None
 
-        for cand in candidates[:4]:
-            if not _check_stream_reachable(cand):
+    with ThreadPoolExecutor(max_workers=3) as fb_ex:
+        futs = [fb_ex.submit(fn) for fn in (_fetch_embed, _fetch_mobile, _fetch_direct)]
+        for fut in as_completed(futs):
+            try:
+                res_pair = _try_parse_html(fut.result())
+                if res_pair:
+                    return _finalize_video_or_audio(
+                        res_pair[0], task_id, res_pair[1], "Facebook", "", "facebook", format_type, quality,
+                        progress_callback=progress_callback,
+                    )
+            except Exception:
                 continue
+
+    try:
+        res_pair = _try_parse_html(_fetch_jina())
+        if res_pair:
             return _finalize_video_or_audio(
-                cand, task_id, title, "Facebook", "", "facebook", format_type, quality,
+                res_pair[0], task_id, res_pair[1], "Facebook", "", "facebook", format_type, quality,
                 progress_callback=progress_callback,
             )
+    except Exception:
+        pass
 
     raise Exception("Plugin Embed không tìm thấy stream công khai")
 
@@ -1086,12 +1316,11 @@ def _fb_try_fdownloader(
     thumb_m = re.search(r'<div class="thumbnail"[\s\S]*?<img[^>]+src="([^"]+)"', html_d)
     thumbnail = html_lib.unescape(thumb_m.group(1)) if thumb_m else ""
 
-    for link in preferred:
-        clean_link = html_lib.unescape(link)
-        if not _check_stream_reachable(clean_link):
-            continue
+    clean_links = [html_lib.unescape(u) for u in preferred]
+    chosen_fb = _pick_first_reachable_url(clean_links[:5])
+    if chosen_fb:
         return _finalize_video_or_audio(
-            clean_link, task_id, title, "Facebook", thumbnail, "facebook", format_type, quality,
+            chosen_fb, task_id, title, "Facebook", thumbnail, "facebook", format_type, quality,
             progress_callback=progress_callback,
         )
 
@@ -1237,27 +1466,28 @@ _TIKWM_LAST_CALL = 0.0
 
 
 def _tikwm_query(url: str) -> Dict[str, Any]:
-    """Gọi TikWM API an toàn đa luồng (giữ nhịp 1.2s/lần để không dính giới hạn 1 req/s khi tải hàng loạt)"""
+    """Gọi TikWM API an toàn đa luồng (chỉ giữ Lock khi cấp lượt giờ, không khóa luồng mạng HTTP)"""
     global _TIKWM_LAST_CALL
     last_err = "Không thể kết nối TikWM"
     for attempt in range(3):
         with _TIKWM_LOCK:
-            wait = 1.2 - (time.time() - _TIKWM_LAST_CALL)
-            if wait > 0:
-                time.sleep(wait)
-            try:
-                resp = creq.post(
-                    "https://www.tikwm.com/api/",
-                    data={"url": url, "hd": 1},
-                    headers={"Referer": "https://www.tikwm.com/", "Origin": "https://www.tikwm.com"},
-                    impersonate="chrome124",
-                    timeout=18,
-                )
-                _TIKWM_LAST_CALL = time.time()
-            except Exception as e:
-                _TIKWM_LAST_CALL = time.time()
-                last_err = str(e)
-                continue
+            now = time.time()
+            scheduled = max(now, _TIKWM_LAST_CALL + 1.1)
+            _TIKWM_LAST_CALL = scheduled
+        wait = scheduled - now
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            resp = creq.post(
+                "https://www.tikwm.com/api/",
+                data={"url": url, "hd": 1},
+                headers={"Referer": "https://www.tikwm.com/", "Origin": "https://www.tikwm.com"},
+                impersonate="chrome124",
+                timeout=15,
+            )
+        except Exception as e:
+            last_err = str(e)
+            continue
 
         if resp.status_code != 200:
             last_err = f"HTTP {resp.status_code}"
@@ -1318,25 +1548,31 @@ def _tiktok_html_backup_query(url: str) -> Dict[str, Any]:
 
 
 def download_tiktok_live_clips(live_urls: List[str], task_dir: str) -> List[str]:
-    """Tải các đoạn Live Photo .mp4 của bài TikTok Photo (nếu bài có và user bật dùng Live Photo)"""
-    live_files: List[str] = []
+    """Tải SONG SONG các đoạn Live Photo .mp4 của bài TikTok Photo"""
     os.makedirs(task_dir, exist_ok=True)
+    jobs: List[Tuple[int, str, str]] = []
     for idx, lu in enumerate(live_urls[:35], 1):
-        if not lu:
-            continue
-        out_lp = os.path.join(task_dir, f"live_{idx:02d}.mp4")
+        if lu:
+            jobs.append((idx, lu, os.path.join(task_dir, f"live_{idx:02d}.mp4")))
+
+    def _dl_one(item: Tuple[int, str, str]) -> Tuple[int, Optional[str]]:
+        idx, lu, out_lp = item
         if os.path.exists(out_lp) and verify_media_file(out_lp, require_video=True, min_bytes=5000):
-            live_files.append(out_lp)
-            continue
+            return idx, out_lp
         try:
             download_stream_curl(lu, out_lp, headers={"Referer": "https://www.tiktok.com/"}, min_bytes=4000, timeout=60)
             if verify_media_file(out_lp, require_video=True, min_bytes=4000):
-                live_files.append(out_lp)
-            else:
-                _cleanup_paths(out_lp)
+                return idx, out_lp
+            _cleanup_paths(out_lp)
         except Exception:
             _cleanup_paths(out_lp)
-    return live_files
+        return idx, None
+
+    results: List[Tuple[int, Optional[str]]] = []
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(jobs)))) as ex:
+        results = list(ex.map(_dl_one, jobs))
+    results.sort(key=lambda x: x[0])
+    return [p for _, p in results if p]
 
 
 def download_tiktok_smart(
@@ -1382,19 +1618,21 @@ def download_tiktok_smart(
     if images:
         task_dir = os.path.join(PHOTOS_DIR, f"task_{task_id}")
         os.makedirs(task_dir, exist_ok=True)
-        photo_files: List[str] = []
         total_imgs = len(images)
+        mp3_path = os.path.join(AUDIOS_DIR, f"clean_{task_id}.mp3")
+        zip_path = os.path.join(PHOTOS_DIR, f"photos_{task_id}.zip")
 
-        for idx, img_url in enumerate(images, 1):
-            if progress_callback:
-                pct = 15.0 + (idx / max(1, total_imgs)) * 40.0
-                progress_callback(pct, f"Tải ảnh {idx}/{total_imgs}...")
+        if progress_callback:
+            progress_callback(22.0, f"Đang tải song song {total_imgs} ảnh + nhạc...")
+
+        def _dl_photo_item(pair: Tuple[int, str]) -> Tuple[int, Optional[str]]:
+            idx, img_url = pair
+            sess = creq.Session(impersonate="chrome124")
             try:
-                ir = creq.get(img_url, headers={"Referer": "https://www.tiktok.com/"}, impersonate="chrome124", timeout=25)
+                ir = sess.get(img_url, headers={"Referer": "https://www.tiktok.com/"}, timeout=20)
                 if ir.status_code != 200 or len(ir.content) < 1500:
-                    continue
+                    return idx, None
                 img_out = os.path.join(task_dir, f"anh_{idx:02d}.jpg")
-                # Nếu đã là JPEG chuẩn -> ghi nguyên bản không làm giảm nét; nếu WebP/PNG -> chuyển sạch sang JPG 95%
                 if ir.content[:2] == b"\xff\xd8":
                     with open(img_out, "wb") as f:
                         f.write(ir.content)
@@ -1404,29 +1642,25 @@ def download_tiktok_smart(
                     im.save(img_out, format="JPEG", quality=95)
                     im.close()
                 if os.path.exists(img_out) and os.path.getsize(img_out) > 1500:
-                    photo_files.append(img_out)
+                    return idx, img_out
             except Exception as img_e:
                 print(f"[TikTokPhoto] Bỏ qua ảnh {idx}: {img_e}")
+            finally:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+            return idx, None
 
-        if not photo_files:
-            raise Exception("Không thể tải ảnh từ bài đăng TikTok Slideshow này")
-
-        zip_path = os.path.join(PHOTOS_DIR, f"photos_{task_id}.zip")
-        package_photos_zip(photo_files, zip_path)
-
-        # Tải trọn vẹn nhạc nền MP3 của bài Photo
-        mp3_path = os.path.join(AUDIOS_DIR, f"clean_{task_id}.mp3")
-        if music_url:
-            if progress_callback:
-                progress_callback(62.0, "Đang tải trọn bài nhạc nền MP3...")
+        def _dl_music_track():
+            if not music_url:
+                return
             tmp_aud = os.path.join(AUDIOS_DIR, f"tmp_tk_{task_id}.bin")
             try:
                 download_stream_curl(music_url, tmp_aud, headers={"Referer": "https://www.tiktok.com/"}, min_bytes=3000, timeout=120)
                 if os.path.exists(tmp_aud):
-                    ct_head = b""
                     with open(tmp_aud, "rb") as af:
                         ct_head = af.read(16)
-                    # Nếu là file MP3 (ID3 hoặc frame MPEG sync 0xFF 0xFB/0xF3/0xF2) -> giữ nguyên
                     if ct_head.startswith(b"ID3") or (len(ct_head) >= 2 and ct_head[0] == 0xFF and (ct_head[1] & 0xE0) == 0xE0):
                         if os.path.exists(mp3_path):
                             os.remove(mp3_path)
@@ -1437,6 +1671,22 @@ def download_tiktok_smart(
                 print(f"[TikTokPhoto] Cảnh báo tải nhạc nền: {aud_e}")
             finally:
                 _cleanup_paths(tmp_aud)
+
+        # Tải ĐỒNG THỜI toàn bộ ảnh + bài nhạc MP3 trong 1 pool đa luồng!
+        with ThreadPoolExecutor(max_workers=min(8, total_imgs + 1)) as pool_ex:
+            fut_music = pool_ex.submit(_dl_music_track) if music_url else None
+            fut_imgs = [pool_ex.submit(_dl_photo_item, (i, u)) for i, u in enumerate(images, 1)]
+            img_results = [f.result() for f in fut_imgs]
+            if fut_music:
+                fut_music.result()
+
+        img_results.sort(key=lambda x: x[0])
+        photo_files = [p for _, p in img_results if p]
+
+        if not photo_files:
+            raise Exception("Không thể tải ảnh từ bài đăng TikTok Slideshow này")
+
+        package_photos_zip(photo_files, zip_path)
 
         has_music = os.path.exists(mp3_path) and verify_media_file(mp3_path, require_video=False, min_bytes=3000)
         if not has_music:

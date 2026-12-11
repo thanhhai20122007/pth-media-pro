@@ -121,7 +121,7 @@ def get_build_id() -> str:
 
 
 SERVER_BUILD_ID = get_build_id()
-APP_VERSION = "V3.6 ULTRA"
+APP_VERSION = "V3.7 TURBO"
 
 
 @app.middleware("http")
@@ -1101,6 +1101,7 @@ async def api_add_task(req: SingleTaskRequest):
             t_id = add_task(u, format_type=req.format_type, session_id=sid, quality=quality)
             if t_id:
                 added_ids.append(t_id)
+        task_worker.wake()
         broadcast_sync({"event": "batch_added", "session_id": sid, "data": {"count": len(added_ids), "session_id": sid}})
         return {"status": "success", "count": len(added_ids), "ids": added_ids}
 
@@ -1109,6 +1110,7 @@ async def api_add_task(req: SingleTaskRequest):
     task_id = add_task(target_url, format_type=req.format_type, session_id=sid, quality=quality)
     if not task_id:
         raise HTTPException(status_code=500, detail="Không thể tạo tác vụ tải")
+    task_worker.wake()
     broadcast_sync({"event": "task_added", "session_id": sid, "data": {"id": task_id, "url": target_url, "session_id": sid}})
     return {"status": "success", "id": task_id}
 
@@ -1124,6 +1126,7 @@ async def api_add_batch(req: BatchTaskRequest):
             t_id = add_task(clean_u, format_type=req.format_type, session_id=sid, quality=quality)
             if t_id:
                 added_ids.append(t_id)
+    task_worker.wake()
     broadcast_sync({"event": "batch_added", "session_id": sid, "data": {"count": len(added_ids), "session_id": sid}})
     return {"status": "success", "count": len(added_ids), "ids": added_ids}
 
@@ -1154,6 +1157,7 @@ async def api_extract_playlist(req: PlaylistExtractRequest):
             if t_id:
                 added_ids.append(t_id)
 
+        task_worker.wake()
         broadcast_sync({"event": "batch_added", "session_id": sid, "data": {"count": len(added_ids), "session_id": sid}})
         return {
             "status": "success",
@@ -1185,6 +1189,7 @@ async def api_retry_task(task_id: int):
         raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ")
     sid = task.get("session_id", "default")
     update_task(task_id, status="PENDING", retry_count=0, progress=0.0, speed="", error_log="")
+    task_worker.wake()
     broadcast_sync({"event": "task_retry", "session_id": sid, "data": {"id": task_id, "session_id": sid}})
     return {"status": "success"}
 

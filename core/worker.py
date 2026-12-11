@@ -22,26 +22,32 @@ class TaskWorker:
         self._running = False
         self._threads: List[threading.Thread] = []
         self.broadcast_callback = broadcast_callback
-        self.num_workers = 4
+        self.num_workers = 8
+        self._wake_cond = threading.Condition()
 
     def is_running(self) -> bool:
         return self._running
+
+    def wake(self):
+        """Đánh thức tức thì các luồng worker ngay khi có link mới được thêm vào hàng đợi"""
+        with self._wake_cond:
+            self._wake_cond.notify_all()
 
     def start(self, num_workers: Optional[int] = None):
         if self._running:
             return
         self._running = True
 
-        # Đọc cấu hình số luồng tải song song từ Database
+        # Đọc cấu hình số luồng tải song song từ Database (mặc định 8 luồng, tối đa 16 luồng)
         if num_workers is not None:
             self.num_workers = num_workers
         else:
             try:
-                self.num_workers = int(get_setting("max_concurrent_downloads", 4))
+                self.num_workers = int(get_setting("max_concurrent_downloads", 8))
             except Exception:
-                self.num_workers = 4
+                self.num_workers = 8
 
-        self.num_workers = max(1, min(self.num_workers, 10))
+        self.num_workers = max(1, min(self.num_workers, 16))
         self._threads = []
 
         for i in range(self.num_workers):
@@ -53,6 +59,7 @@ class TaskWorker:
 
     def stop(self):
         self._running = False
+        self.wake()
 
     def notify_ui(self, event_type: str, data: dict):
         if self.broadcast_callback:
@@ -66,7 +73,9 @@ class TaskWorker:
             # Lấy và khóa nguyên tử 1 task PENDING tiếp theo (không bao giờ bị trùng giữa các worker)
             task = claim_next_pending_task()
             if not task:
-                time.sleep(0.6)
+                with self._wake_cond:
+                    if self._running:
+                        self._wake_cond.wait(timeout=0.35)
                 continue
 
             task_id = task["id"]

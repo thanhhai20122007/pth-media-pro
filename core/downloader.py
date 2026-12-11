@@ -35,6 +35,7 @@ from core.bypass_engines import (
     download_telegram_public_post,
     is_telegram_story_url,
     download_tiktok_smart,
+    download_stream_curl,
     try_cnv_fetch_universal,
     extract_facebook_media_urls_from_html,
     verify_media_file,
@@ -111,11 +112,18 @@ def resolve_redirect_url(url: str) -> str:
             pass
         return u
 
+    # Bỏ qua bước HTTP HEAD thừa cho các link gốc đã chuẩn hóa (YouTube, Instagram, Threads, Telegram, Twitter/X) -> vào tải ngay lập tức
+    low_u = u.lower()
+    if any(k in low_u for k in ("youtube.com/", "youtu.be/", "instagram.com/", "threads.net/", "threads.com/", "t.me/", "telegram.me/", "twitter.com/", "x.com/")):
+        return u
+    if not any(s in low_u for s in ("pin.it", "xhslink.com", "t.co/", "bit.ly", "tinyurl", "short", "/s/", "/share")):
+        return u
+
     try:
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36"
         }
-        resp = requests.head(u, headers=headers, allow_redirects=True, timeout=8)
+        resp = requests.head(u, headers=headers, allow_redirects=True, timeout=5)
         if resp.url and resp.url.startswith("http") and "login" not in resp.url and "checkpoint" not in resp.url:
             from urllib.parse import urlparse
             p = urlparse(resp.url)
@@ -152,7 +160,15 @@ def download_file_stream(
     progress_callback: Optional[Callable[[float, str], None]] = None,
     headers: Optional[Dict[str, str]] = None,
 ) -> bool:
-    """Tải tệp theo stream HTTP tối ưu bộ đệm lớn (512KB) và tính toán tiến trình thực tế"""
+    """Tải tệp đa luồng phân mảnh Range-HTTP tốc độ cao (kèm fallback stream 512KB)"""
+    try:
+        if download_stream_curl(url, output_path, headers=headers, progress_callback=progress_callback, min_bytes=4096):
+            if progress_callback:
+                progress_callback(100.0, "Hoàn tất")
+            return True
+    except Exception:
+        pass
+
     req_headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
         "Referer": "https://www.google.com/",
@@ -327,21 +343,21 @@ def download_with_ytdlp_engine(
         "quiet": True,
         "no_warnings": True,
         "force_ipv4": True,
-        "retries": 3 if is_cloud_env else 12,
-        "fragment_retries": 4 if is_cloud_env else 12,
+        "retries": 2 if is_cloud_env else 8,
+        "fragment_retries": 3 if is_cloud_env else 8,
         "continuedl": True,
         "nocheckcertificate": True,          # Bỏ qua xác thực SSL lặp lại trên từng mảnh phân đoạn
-        "socket_timeout": 15 if is_cloud_env else 25,
+        "socket_timeout": 10 if is_cloud_env else 18,
         "postprocessor_args": {
             "Merger": ["-c", "copy"]         # Ghép luồng video + audio bằng stream copy chỉ 1-2 giây
         }
     }
 
-    # Tối ưu hóa bộ nhớ RAM linh hoạt: Trên Cloud (Render 512MB RAM) dùng cấu hình tinh gọn chống crash; trên PC dùng full công suất
+    # Tối ưu hóa đa luồng tải mảnh: Cloud 8 luồng song song (nhẹ RAM) / PC 16 luồng toàn công suất
     if is_cloud_env:
-        ydl_opts["concurrent_fragment_downloads"] = 4
+        ydl_opts["concurrent_fragment_downloads"] = 8
         ydl_opts["buffersize"] = 4 * 1024 * 1024
-        ydl_opts["http_chunk_size"] = 5242880
+        ydl_opts["http_chunk_size"] = 10485760
     else:
         ydl_opts["concurrent_fragment_downloads"] = 16
         ydl_opts["buffersize"] = 16 * 1024 * 1024
@@ -524,15 +540,25 @@ def download_threads_engine(
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36",
     }
 
+    html = ""
     try:
-        resp = requests.get(jina_url, headers=headers, timeout=25)
-    except Exception as net_err:
-        raise Exception(f"Không thể kết nối đến máy chủ giải mã Threads: {net_err}")
+        # Thử kết nối trực tiếp Chrome TLS trong 6s trước (nhanh hơn nhiều nếu Threads không chặn IP)
+        r_dir = creq.get(url, impersonate="chrome124", allow_redirects=True, timeout=6)
+        if r_dir.status_code == 200 and ".mp4" in r_dir.text:
+            html = r_dir.text.replace(r'\/', '/')
+    except Exception:
+        pass
 
-    if resp.status_code != 200:
-        raise Exception(f"Không thể đọc nội dung bài viết Threads (HTTP {resp.status_code})")
+    if not html:
+        try:
+            resp = requests.get(jina_url, headers=headers, timeout=18)
+        except Exception as net_err:
+            raise Exception(f"Không thể kết nối đến máy chủ giải mã Threads: {net_err}")
 
-    html = resp.text.replace(r'\/', '/')
+        if resp.status_code != 200:
+            raise Exception(f"Không thể đọc nội dung bài viết Threads (HTTP {resp.status_code})")
+
+        html = resp.text.replace(r'\/', '/')
 
     # 1. Bóc tách tiêu đề bài viết
     m_title = re.search(r'<title>(.*?)</title>', html, re.DOTALL)

@@ -114,7 +114,7 @@ DEFAULT_SETTINGS = {
     "slideshow_include_music": True,
     "slideshow_use_live": False,
     "custom_hashtags": "#xuhuong #viral #reels #shorts",
-    "max_concurrent_downloads": 4,  # Số tác vụ tải song song cùng lúc (1-10)
+    "max_concurrent_downloads": 8,  # Số tác vụ tải song song cùng lúc (1-16)
     "web_port": 5000,
 }
 

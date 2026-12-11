@@ -4,6 +4,7 @@ import time
 import tempfile
 import shutil
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, Optional, Callable, List
 from core.config import (
     FFMPEG_EXE,
@@ -480,44 +481,50 @@ def _prepare_slideshow_frames(
         canvas_w -= canvas_w % 2
         canvas_h -= canvas_h % 2
 
-    out_frames: List[str] = []
-    for idx, im in enumerate(opened, 1):
-        iw, ih = im.size
-        # Nếu ảnh cùng tỉ lệ gần như khớp khung hình thì phóng/nén gọn trực tiếp
-        ratio_diff = abs((iw / max(1, ih)) - (canvas_w / max(1, canvas_h)))
-        if ratio_diff < 0.03:
-            canvas = im.resize((canvas_w, canvas_h), Image.LANCZOS)
-        else:
-            # Nền mờ nghệ thuật từ chính bức ảnh
-            bg_scale = max(canvas_w / max(1, iw), canvas_h / max(1, ih))
-            bg_w = int(round(iw * bg_scale))
-            bg_h = int(round(ih * bg_scale))
-            bg = im.resize((bg_w, bg_h), Image.BILINEAR)
-            left = max(0, (bg_w - canvas_w) // 2)
-            top = max(0, (bg_h - canvas_h) // 2)
-            bg = bg.crop((left, top, left + canvas_w, top + canvas_h))
-            # Downscale tạm trước khi blur để giảm RAM cực mạnh mà vẫn mịn đẹp
-            small_bg = bg.resize((max(64, canvas_w // 6), max(64, canvas_h // 6)), Image.BILINEAR)
-            small_bg = small_bg.filter(ImageFilter.GaussianBlur(radius=8))
-            canvas = small_bg.resize((canvas_w, canvas_h), Image.BILINEAR)
+    out_frames: List[Optional[str]] = [None] * len(opened)
 
-            fg_scale = min(canvas_w / max(1, iw), canvas_h / max(1, ih))
-            fg_w = max(2, int(round(iw * fg_scale)))
-            fg_h = max(2, int(round(ih * fg_scale)))
-            fg = im.resize((fg_w, fg_h), Image.LANCZOS)
-            canvas.paste(fg, ((canvas_w - fg_w) // 2, (canvas_h - fg_h) // 2))
-
-        frame_path = os.path.join(work_dir, f"frame_{idx:03d}.jpg")
-        canvas.save(frame_path, format="JPEG", quality=93, optimize=True)
-        out_frames.append(frame_path)
-
-    for im in opened:
+    def _compose_one(item):
+        idx, im = item
         try:
-            im.close()
-        except Exception:
-            pass
+            iw, ih = im.size
+            ratio_diff = abs((iw / max(1, ih)) - (canvas_w / max(1, canvas_h)))
+            if ratio_diff < 0.03:
+                canvas = im.resize((canvas_w, canvas_h), Image.LANCZOS)
+            else:
+                bg_scale = max(canvas_w / max(1, iw), canvas_h / max(1, ih))
+                bg_w = int(round(iw * bg_scale))
+                bg_h = int(round(ih * bg_scale))
+                bg = im.resize((bg_w, bg_h), Image.BILINEAR)
+                left = max(0, (bg_w - canvas_w) // 2)
+                top = max(0, (bg_h - canvas_h) // 2)
+                bg = bg.crop((left, top, left + canvas_w, top + canvas_h))
+                small_bg = bg.resize((max(64, canvas_w // 6), max(64, canvas_h // 6)), Image.BILINEAR)
+                small_bg = small_bg.filter(ImageFilter.GaussianBlur(radius=8))
+                canvas = small_bg.resize((canvas_w, canvas_h), Image.BILINEAR)
 
-    return out_frames, canvas_w, canvas_h
+                fg_scale = min(canvas_w / max(1, iw), canvas_h / max(1, ih))
+                fg_w = max(2, int(round(iw * fg_scale)))
+                fg_h = max(2, int(round(ih * fg_scale)))
+                fg = im.resize((fg_w, fg_h), Image.LANCZOS)
+                canvas.paste(fg, ((canvas_w - fg_w) // 2, (canvas_h - fg_h) // 2))
+
+            frame_path = os.path.join(work_dir, f"frame_{idx + 1:03d}.jpg")
+            canvas.save(frame_path, format="JPEG", quality=93, optimize=True)
+            out_frames[idx] = frame_path
+        finally:
+            try:
+                im.close()
+            except Exception:
+                pass
+
+    if len(opened) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(opened))) as ex:
+            list(ex.map(_compose_one, list(enumerate(opened))))
+    else:
+        _compose_one((0, opened[0]))
+
+    final_frames = [p for p in out_frames if p]
+    return final_frames, canvas_w, canvas_h
 
 
 def render_slideshow_video(
