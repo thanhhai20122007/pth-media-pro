@@ -50,6 +50,7 @@ from core.processor import (
     render_slideshow_video,
     package_photos_zip,
     _probe_media_duration,
+    get_active_encoder_name,
 )
 from core.bypass_engines import download_tiktok_live_clips
 from core.downloader import sanitize_filename, extract_playlist_or_channel
@@ -61,6 +62,19 @@ from core.ai_engine import (
     separate_vocal_and_beat,
     apply_anti_copyright_shield,
     get_video_duration,
+    transcribe_to_segments,
+    translate_segments_smart,
+    segments_to_srt,
+    parse_srt_text,
+    trim_video_silence,
+    generate_seo_metadata,
+)
+from core.ai_key_manager import (
+    add_keys_bulk,
+    get_masked_summary,
+    verify_all_keys,
+    delete_key,
+    clear_invalid_keys,
 )
 from core.worker import task_worker
 from core.clipboard_watcher import clipboard_watcher
@@ -121,7 +135,7 @@ def get_build_id() -> str:
 
 
 SERVER_BUILD_ID = get_build_id()
-APP_VERSION = "V3.7 TURBO"
+APP_VERSION = "V4.0 AI PRO"
 
 
 @app.middleware("http")
@@ -241,11 +255,47 @@ class AutoCaptionRequest(BaseModel):
     style_preset: Optional[str] = "capcut_yellow"
     position: Optional[str] = "bottom"
     skip_if_exists: Optional[bool] = True
+    target_lang: Optional[str] = "keep"
+    srt_text: Optional[str] = None
+    blur_rect: Optional[Dict] = None
+    sync: Optional[bool] = False
 
 
 class VoiceoverDubbingRequest(BaseModel):
     task_id: int
-    voice_type: Optional[str] = "male_north"
+    voice_type: Optional[str] = "vi_female"
+    voice_engine: Optional[str] = "auto"
+    target_lang: Optional[str] = "vi"
+    bg_volume: Optional[float] = 0.18
+    srt_text: Optional[str] = None
+    blur_rect: Optional[Dict] = None
+    sync: Optional[bool] = False
+
+
+class TranscribeRequest(BaseModel):
+    task_id: int
+    source_lang: Optional[str] = "auto"
+    target_lang: Optional[str] = "keep"
+    existing_srt: Optional[str] = None
+
+
+class SilenceTrimRequest(BaseModel):
+    task_id: int
+    noise_db: Optional[float] = -32.0
+    min_silence: Optional[float] = 0.45
+    crop_916: Optional[bool] = False
+
+
+class SeoRequest(BaseModel):
+    task_id: int
+    target_lang: Optional[str] = "vi"
+    srt_text: Optional[str] = None
+
+
+class BulkKeysRequest(BaseModel):
+    raw_text: str
+    provider: Optional[str] = "auto"
+    verify: Optional[bool] = True
 
 
 class HighlightsRequest(BaseModel):
@@ -379,6 +429,7 @@ async def api_get_version():
     return {
         "version": APP_VERSION,
         "build_id": SERVER_BUILD_ID,
+        "encoder": get_active_encoder_name(),
         "server_time": int(time.time())
     }
 
@@ -729,6 +780,9 @@ def _find_existing_variant_path(task: dict, variant: Optional[str]) -> Optional[
     if v == "dubbed":
         return _newest_existing([os.path.join(PROCESSED_DIR, f"dubbed_{task_id}.mp4")])
 
+    if v == "trimmed":
+        return _newest_existing([os.path.join(PROCESSED_DIR, f"trimmed_{task_id}.mp4")])
+
     return _newest_existing([final_path, raw_path])
 
 
@@ -739,8 +793,9 @@ _VARIANT_CATALOG = (
     ("audio", "Nhạc MP3", "audio"),
     ("compressed", "Nén Gọn", "video"),
     ("anticopy", "Anti-Copyright", "video"),
-    ("captioned", "Phụ Đề CapCut", "video"),
+    ("captioned", "Phụ Đề & Che Chữ", "video"),
     ("dubbed", "Lồng Tiếng AI", "video"),
+    ("trimmed", "Cắt Khoảng Lặng", "video"),
 )
 
 
@@ -753,7 +808,7 @@ def _get_task_variants(task: dict, include_missing: bool = True, is_slideshow: O
     items: List[dict] = []
 
     for key, label, media_type in _VARIANT_CATALOG:
-        if audio_only and key in ("clean", "processed", "watermarked", "compressed", "anticopy", "captioned", "dubbed"):
+        if audio_only and key in ("clean", "processed", "watermarked", "compressed", "anticopy", "captioned", "dubbed", "trimmed"):
             continue
         effective_label = "Video Ảnh + Nhạc" if (is_slideshow and key == "clean") else label
         path = _find_existing_variant_path(task, key)
@@ -1273,6 +1328,115 @@ async def api_compress_task(task_id: int, bg_tasks: BackgroundTasks):
     return {"status": "compressing_started"}
 
 
+@app.get("/api/ai/keys")
+async def api_get_ai_keys():
+    """Trả về thống kê và danh sách key AI đã che ký tự bí mật"""
+    return {
+        "status": "success",
+        "encoder": get_active_encoder_name(),
+        "providers": get_masked_summary(),
+    }
+
+
+@app.post("/api/ai/keys")
+async def api_add_ai_keys(req: BulkKeysRequest):
+    res = add_keys_bulk(req.raw_text, default_provider=req.provider or "auto")
+    summary = await asyncio.to_thread(verify_all_keys) if req.verify else get_masked_summary()
+    return {"status": "success", **res, "providers": summary}
+
+
+@app.post("/api/ai/keys/test")
+async def api_test_ai_keys(provider: Optional[str] = None):
+    summary = await asyncio.to_thread(verify_all_keys, provider)
+    return {"status": "success", "providers": summary}
+
+
+@app.post("/api/ai/keys/clear-invalid")
+async def api_clear_invalid_ai_keys(provider: Optional[str] = None):
+    removed = clear_invalid_keys(provider)
+    return {"status": "success", "removed": removed, "providers": get_masked_summary()}
+
+
+@app.delete("/api/ai/keys/{provider}/{index}")
+async def api_delete_ai_key(provider: str, index: int):
+    ok = delete_key(provider, index)
+    if not ok:
+        raise HTTPException(status_code=400, detail="Không thể xóa key này (hoặc key đến từ biến môi trường)")
+    return {"status": "success", "providers": get_masked_summary()}
+
+
+@app.get("/api/tasks/{task_id}/frame")
+async def api_get_task_video_frame(task_id: int):
+    """Trích xuất 1 khung hình mẫu từ video để kéo chọn vùng che phụ đề cứng/logo trực quan"""
+    task = get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ")
+    src_path = task.get("raw_path") or task.get("final_path")
+    if not src_path or not os.path.exists(src_path):
+        raise HTTPException(status_code=404, detail="Không tìm thấy tệp video")
+    frame_path = os.path.join(PROCESSED_DIR, f"frame_{task_id}.jpg")
+    if not os.path.exists(frame_path) or os.path.getsize(frame_path) < 1000:
+        from core.config import FFMPEG_EXE
+        dur = get_video_duration(src_path)
+        ts = max(0.2, min(dur * 0.25, 4.0))
+        def _grab():
+            subprocess.run(
+                [FFMPEG_EXE, "-y", "-ss", f"{ts:.2f}", "-i", src_path, "-vframes", "1", "-q:v", "3", frame_path],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15,
+            )
+        await asyncio.to_thread(_grab)
+    if not os.path.exists(frame_path):
+        raise HTTPException(status_code=500, detail="Không trích xuất được khung hình")
+    return FileResponse(path=frame_path, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/ai/srt/{task_id}")
+async def api_get_saved_srt(task_id: int):
+    srt_path = os.path.join(PROCESSED_DIR, f"subs_{task_id}.srt")
+    if os.path.exists(srt_path):
+        with open(srt_path, "r", encoding="utf-8") as sf:
+            return {"exists": True, "srt_text": sf.read()}
+    return {"exists": False, "srt_text": ""}
+
+
+@app.post("/api/ai/transcribe")
+async def api_ai_transcribe(req: TranscribeRequest):
+    """Nhận diện lời nói tạo SRT (Groq Whisper / Gemini) & tùy chọn dịch SRT sang ngôn ngữ đích"""
+    task = get_task(req.task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ")
+    src_path = task.get("raw_path") or task.get("final_path")
+    if not src_path or not os.path.exists(src_path):
+        raise HTTPException(status_code=400, detail="Không tìm thấy tệp video/audio")
+
+    def _work():
+        if req.existing_srt and req.existing_srt.strip():
+            segs = parse_srt_text(req.existing_srt)
+            src_lang = req.source_lang or "auto"
+            eng = "edited_srt"
+        else:
+            st = transcribe_to_segments(src_path, source_lang=req.source_lang)
+            segs = st["segments"]
+            src_lang = st.get("language", "auto")
+            eng = st.get("engine", "groq")
+
+        tgt = (req.target_lang or "keep").strip().lower()
+        if tgt not in ("keep", "orig", "") and src_lang != tgt:
+            segs = translate_segments_smart(segs, target_lang=tgt, source_lang=src_lang)
+
+        srt_txt = segments_to_srt(segs)
+        srt_path = os.path.join(PROCESSED_DIR, f"subs_{req.task_id}.srt")
+        with open(srt_path, "w", encoding="utf-8") as sf:
+            sf.write(srt_txt)
+        return {"srt_text": srt_txt, "segment_count": len(segs), "language": src_lang, "engine": eng}
+
+    try:
+        res = await asyncio.to_thread(_work)
+        return {"status": "success", **res}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e)[:220])
+
+
 @app.post("/api/ai/autocaptions")
 async def api_autocaptions(req: AutoCaptionRequest, bg_tasks: BackgroundTasks):
     task = get_task(req.task_id)
@@ -1282,26 +1446,47 @@ async def api_autocaptions(req: AutoCaptionRequest, bg_tasks: BackgroundTasks):
     if not src_path or not os.path.exists(src_path):
         raise HTTPException(status_code=400, detail="Không tìm thấy tệp video để tạo phụ đề")
     sid = task.get("session_id", "default")
+    out_cap = os.path.join(PROCESSED_DIR, f"captioned_{req.task_id}.mp4")
 
     def run_captions():
+        update_task(req.task_id, speed="AI Phụ Đề / Che Chữ", progress=30.0)
+        broadcast_sync({"event": "task_progress", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "progress": 30.0, "speed": "AI Phụ Đề"}})
+        apply_ai_autocaptions(
+            video_path=src_path,
+            output_path=out_cap,
+            style_preset=req.style_preset or "capcut_yellow",
+            position=req.position or "bottom",
+            skip_if_exists=bool(req.skip_if_exists),
+            target_lang=req.target_lang or "keep",
+            srt_text=req.srt_text,
+            blur_rect=req.blur_rect,
+            task_id=req.task_id,
+        )
+        update_task(req.task_id, final_path=out_cap, file_size=os.path.getsize(out_cap), speed="Đã tạo phụ đề", progress=100.0, status="READY")
+        broadcast_sync({"event": "task_done", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "status": "READY", "final_path": out_cap}})
+
+    if req.sync:
         try:
-            update_task(req.task_id, speed="AI Phụ Đề", progress=30.0)
-            broadcast_sync({"event": "task_progress", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "progress": 30.0, "speed": "AI Phụ Đề"}})
-            out_cap = os.path.join(PROCESSED_DIR, f"captioned_{req.task_id}.mp4")
-            apply_ai_autocaptions(
-                video_path=src_path,
-                output_path=out_cap,
-                style_preset=req.style_preset or "capcut_yellow",
-                position=req.position or "bottom",
-                skip_if_exists=bool(req.skip_if_exists)
-            )
-            update_task(req.task_id, final_path=out_cap, speed="Đã tạo phụ đề", progress=100.0, status="READY")
-            broadcast_sync({"event": "task_done", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "status": "READY", "final_path": out_cap}})
+            await asyncio.to_thread(run_captions)
+            mt = int(os.path.getmtime(out_cap))
+            return {
+                "status": "success",
+                "variant": "captioned",
+                "stream_url": f"/media/stream/{req.task_id}?variant=captioned&v={mt}",
+                "download_url": f"/api/download/{req.task_id}?type=captioned",
+            }
+        except Exception as e:
+            update_task(req.task_id, error_log=f"Lỗi tạo phụ đề: {str(e)[:150]}")
+            raise HTTPException(status_code=500, detail=f"Lỗi tạo phụ đề: {str(e)[:220]}")
+
+    def run_bg():
+        try:
+            run_captions()
         except Exception as e:
             update_task(req.task_id, error_log=f"Lỗi tạo phụ đề: {str(e)[:150]}")
             broadcast_sync({"event": "task_error", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "error": str(e)[:150]}})
 
-    bg_tasks.add_task(run_captions)
+    bg_tasks.add_task(run_bg)
     return {"status": "autocaptions_started"}
 
 
@@ -1314,25 +1499,107 @@ async def api_dubbing(req: VoiceoverDubbingRequest, bg_tasks: BackgroundTasks):
     if not src_path or not os.path.exists(src_path):
         raise HTTPException(status_code=400, detail="Không tìm thấy tệp video để lồng tiếng")
     sid = task.get("session_id", "default")
+    out_dub = os.path.join(PROCESSED_DIR, f"dubbed_{req.task_id}.mp4")
 
     def run_dub():
+        update_task(req.task_id, speed="AI Lồng Tiếng", progress=30.0)
+        broadcast_sync({"event": "task_progress", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "progress": 30.0, "speed": "AI Lồng Tiếng"}})
+        apply_ai_voiceover_dubbing(
+            video_path=src_path,
+            output_path=out_dub,
+            voice_type=req.voice_type or "vi_female",
+            voice_engine=req.voice_engine or "auto",
+            target_lang=req.target_lang or "vi",
+            bg_volume=float(req.bg_volume if req.bg_volume is not None else 0.18),
+            srt_text=req.srt_text,
+            blur_rect=req.blur_rect,
+        )
+        update_task(req.task_id, final_path=out_dub, file_size=os.path.getsize(out_dub), speed="Đã lồng tiếng", progress=100.0, status="READY")
+        broadcast_sync({"event": "task_done", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "status": "READY", "final_path": out_dub}})
+
+    if req.sync:
         try:
-            update_task(req.task_id, speed="AI Lồng Tiếng", progress=30.0)
-            broadcast_sync({"event": "task_progress", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "progress": 30.0, "speed": "AI Lồng Tiếng"}})
-            out_dub = os.path.join(PROCESSED_DIR, f"dubbed_{req.task_id}.mp4")
-            apply_ai_voiceover_dubbing(
-                video_path=src_path,
-                output_path=out_dub,
-                voice_type=req.voice_type or "male_north"
-            )
-            update_task(req.task_id, final_path=out_dub, speed="Đã lồng tiếng", progress=100.0, status="READY")
-            broadcast_sync({"event": "task_done", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "status": "READY", "final_path": out_dub}})
+            await asyncio.to_thread(run_dub)
+            mt = int(os.path.getmtime(out_dub))
+            return {
+                "status": "success",
+                "variant": "dubbed",
+                "stream_url": f"/media/stream/{req.task_id}?variant=dubbed&v={mt}",
+                "download_url": f"/api/download/{req.task_id}?type=dubbed",
+            }
+        except Exception as e:
+            update_task(req.task_id, error_log=f"Lỗi lồng tiếng: {str(e)[:150]}")
+            raise HTTPException(status_code=500, detail=f"Lỗi lồng tiếng: {str(e)[:220]}")
+
+    def run_bg():
+        try:
+            run_dub()
         except Exception as e:
             update_task(req.task_id, error_log=f"Lỗi lồng tiếng: {str(e)[:150]}")
             broadcast_sync({"event": "task_error", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "error": str(e)[:150]}})
 
-    bg_tasks.add_task(run_dub)
+    bg_tasks.add_task(run_bg)
     return {"status": "dubbing_started"}
+
+
+@app.post("/api/ai/silence-trim")
+async def api_silence_trim(req: SilenceTrimRequest):
+    task = get_task(req.task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ")
+    src_path = task.get("raw_path") or task.get("final_path")
+    if not src_path or not os.path.exists(src_path):
+        raise HTTPException(status_code=400, detail="Không tìm thấy tệp video")
+    sid = task.get("session_id", "default")
+    out_trim = os.path.join(PROCESSED_DIR, f"trimmed_{req.task_id}.mp4")
+    try:
+        res = await asyncio.to_thread(
+            trim_video_silence,
+            src_path,
+            out_trim,
+            noise_db=float(req.noise_db or -32.0),
+            min_silence=float(req.min_silence or 0.45),
+            crop_916=bool(req.crop_916),
+        )
+        update_task(req.task_id, final_path=out_trim, file_size=os.path.getsize(out_trim), duration=int(round(res["new_duration"])), status="READY", speed="Đã cắt khoảng lặng")
+        broadcast_sync({"event": "task_done", "session_id": sid, "data": {"id": req.task_id, "session_id": sid, "status": "READY"}})
+        mt = int(os.path.getmtime(out_trim))
+        return {
+            "status": "success",
+            "variant": "trimmed",
+            "removed_sec": res["removed_sec"],
+            "kept_segments": res["kept_segments"],
+            "new_duration": res["new_duration"],
+            "stream_url": f"/media/stream/{req.task_id}?variant=trimmed&v={mt}",
+            "download_url": f"/api/download/{req.task_id}?type=trimmed",
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Lỗi cắt khoảng lặng: {str(e)[:200]}")
+
+
+@app.post("/api/ai/seo")
+async def api_ai_seo(req: SeoRequest):
+    task = get_task(req.task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tác vụ")
+    src_path = task.get("raw_path") or task.get("final_path") or ""
+    srt_txt = req.srt_text
+    if not srt_txt:
+        srt_path = os.path.join(PROCESSED_DIR, f"subs_{req.task_id}.srt")
+        if os.path.exists(srt_path):
+            with open(srt_path, "r", encoding="utf-8") as sf:
+                srt_txt = sf.read()
+    try:
+        data = await asyncio.to_thread(
+            generate_seo_metadata,
+            src_path,
+            video_title=task.get("title") or "",
+            target_lang=req.target_lang or "vi",
+            srt_text=srt_txt,
+        )
+        return {"status": "success", "data": data}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Lỗi AI viết SEO: {str(e)[:200]}")
 
 
 @app.post("/api/ai/highlights")
@@ -1811,6 +2078,18 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
                     raise HTTPException(status_code=500, detail=f"Lỗi lồng tiếng: {str(e)[:150]}")
             else:
                 raise HTTPException(status_code=404, detail="Không tìm thấy file nguồn để lồng tiếng")
+
+    elif type == "trimmed":
+        trim_path = os.path.join(PROCESSED_DIR, f"trimmed_{task_id}.mp4")
+        if os.path.exists(trim_path):
+            target_path = trim_path
+        else:
+            src_path = task.get("raw_path") or task.get("final_path")
+            if src_path and os.path.exists(src_path):
+                res = await asyncio.to_thread(trim_video_silence, src_path, trim_path)
+                target_path = res["output_path"]
+            else:
+                raise HTTPException(status_code=404, detail="Không tìm thấy file nguồn")
 
     elif type == "anticopy":
         anticopy_path = os.path.join(PROCESSED_DIR, f"anticopy_{task_id}.mp4")

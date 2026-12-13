@@ -269,6 +269,9 @@ def delete_task(task_id: int, delete_file: bool = False) -> bool:
             os.path.join(PROCESSED_DIR, f"captioned_{task_id}.mp4"),
             os.path.join(PROCESSED_DIR, f"dubbed_{task_id}.mp4"),
             os.path.join(PROCESSED_DIR, f"anticopy_{task_id}.mp4"),
+            os.path.join(PROCESSED_DIR, f"trimmed_{task_id}.mp4"),
+            os.path.join(PROCESSED_DIR, f"subs_{task_id}.srt"),
+            os.path.join(PROCESSED_DIR, f"frame_{task_id}.jpg"),
             os.path.join(AUDIOS_DIR, f"clean_{task_id}.mp3"),
             os.path.join(PHOTOS_DIR, f"photos_{task_id}.zip"),
         ]

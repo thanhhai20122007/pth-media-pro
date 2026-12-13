@@ -1162,6 +1162,45 @@
                     <label class="font-semibold text-white">Bộ Hashtag Mặc Định</label>
                     <input type="text" id="settingHashtags" class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-white" value="#xuhuong #viral #reels #shorts">
                 </div>
+
+                <!-- Multi-Provider AI API Key Vault -->
+                <div class="p-3.5 rounded-xl bg-slate-800/80 border border-indigo-500/35 space-y-2.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex items-center space-x-2">
+                            <i class="fa-solid fa-key text-amber-400 text-sm"></i>
+                            <span class="font-bold text-white text-xs">Trung Tâm API Key AI (Groq / Gemini / ElevenLabs)</span>
+                        </div>
+                        <span id="aiEncoderBadge" class="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                            Đang kiểm tra GPU/CPU...
+                        </span>
+                    </div>
+                    <div id="aiKeyVaultSummary" class="grid grid-cols-3 gap-1.5 text-[11px]"></div>
+                    <textarea id="aiKeysBulkInput" rows="3" placeholder="Dán 1 hoặc nhiều API key (gsk_..., AIza.../AQ...., sk_...) hoặc kèm email ở dòng trên -> tự nhận diện & tự xoay key khi hết quota..." class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-indigo-500"></textarea>
+                    <div class="flex flex-wrap items-center justify-between gap-1.5">
+                        <div class="flex items-center space-x-1.5">
+                            <button type="button" onclick="saveBulkAiKeys()" id="btnSaveAiKeys" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold transition">
+                                <i class="fa-solid fa-plus mr-1"></i>Lưu &amp; Kiểm Tra Key
+                            </button>
+                            <button type="button" onclick="testAllAiKeys()" id="btnTestAiKeys" class="px-2.5 py-1 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 text-[11px] font-semibold transition">
+                                <i class="fa-solid fa-rotate mr-1"></i>Kiểm Tra Lại
+                            </button>
+                        </div>
+                        <button type="button" onclick="clearInvalidAiKeys()" class="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 text-[11px] font-semibold transition">
+                            <i class="fa-solid fa-broom mr-1"></i>Xóa Key Lỗi
+                        </button>
+                    </div>
+                    <div id="aiKeysMaskedList" class="max-h-36 overflow-y-auto space-y-1 text-[10px] hidden"></div>
+                    <details class="text-[10px] text-slate-400 bg-slate-950/70 rounded-lg p-2 border border-slate-800">
+                        <summary class="cursor-pointer font-semibold text-amber-300 hover:text-amber-200">
+                            <i class="fa-solid fa-book-open mr-1"></i>Hướng dẫn cụ thể lấy API Key chuẩn (đặc biệt ElevenLabs &amp; Gemini)
+                        </summary>
+                        <div class="mt-2 space-y-1.5 text-slate-300 pl-2 border-l border-slate-700">
+                            <div><b>1. ElevenLabs (tránh lỗi thiếu quyền TTS):</b> Đăng nhập <code>elevenlabs.io</code> &rarr; Góc dưới trái bấm Avatar &rarr; <b>Developers / API Keys</b> &rarr; <b>+ Create Key</b> &rarr; Ở mục quyền hạn (Permissions), bật <b>Access All</b> hoặc tích bật tối thiểu <b>Text to Speech (Access)</b> + <b>Voices (Read)</b> rồi copy mã <code>sk_...</code>.</div>
+                            <div><b>2. Groq Whisper &amp; LLM (Miễn phí siêu tốc):</b> Vào <code>console.groq.com/keys</code> &rarr; <b>Create API Key</b> &rarr; copy mã <code>gsk_...</code> (1 key/tài khoản miễn phí phiên âm SRT cực nhanh).</div>
+                            <div><b>3. Google AI Studio (Gemini):</b> Vào <code>aistudio.google.com/apikey</code> &rarr; <b>Create API key</b> &rarr; dán nhiều key để hệ thống tự xoay vòng khi chạm quota.</div>
+                        </div>
+                    </details>
+                </div>
             </div>
 
             <div class="flex justify-end space-x-2 pt-3 border-t border-slate-800">
@@ -1171,67 +1210,126 @@
         </div>
     </div>
 
-    <!-- ==================== MODAL: AI STUDIO (CAPCUT CAPTIONS & VOICE DUBBING) ==================== -->
-    <div id="aiStudioModal" class="fixed inset-0 bg-slate-950/85 backdrop-blur-md z-50 flex items-center justify-center p-4 hidden">
-        <div class="bg-slate-900 border border-slate-700 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl relative">
+    <!-- ==================== MODAL: AI STUDIO PRO ==================== -->
+    <div id="aiStudioModal" class="fixed inset-0 bg-slate-950/85 backdrop-blur-md z-50 flex items-center justify-center p-2 sm:p-4 hidden">
+        <div class="bg-slate-900 border border-slate-700 rounded-2xl max-w-2xl w-full max-h-[92vh] overflow-y-auto p-5 sm:p-6 space-y-4 shadow-2xl relative">
             <div class="flex items-center justify-between border-b border-slate-800 pb-3">
                 <div class="flex items-center space-x-2">
                     <div class="w-8 h-8 rounded-lg bg-gradient-to-tr from-purple-500 to-pink-500 flex items-center justify-center text-white text-sm">
                         <i class="fa-solid fa-wand-magic-sparkles"></i>
                     </div>
                     <div>
-                        <h3 class="font-bold text-white text-base">PTH AI Studio Pro</h3>
-                        <p class="text-[11px] text-slate-400">Tạo phụ đề chạy chữ CapCut & Lồng tiếng AI thông minh</p>
+                        <h3 class="font-bold text-white text-base">PTH AI Studio Pro V4.0</h3>
+                        <p class="text-[11px] text-slate-400">Groq Whisper SRT • Che Chữ Cứng • Lồng Tiếng Neural • Cắt Khoảng Lặng • SEO AI</p>
                     </div>
                 </div>
                 <button onclick="closeModal('aiStudioModal')" class="text-slate-400 hover:text-white"><i class="fa-solid fa-xmark text-lg"></i></button>
             </div>
 
-            <!-- Tab Selection -->
-            <div class="grid grid-cols-2 sm:grid-cols-4 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-[11px] font-semibold">
+            <!-- Tab Selection (6 Tabs) -->
+            <div class="grid grid-cols-3 sm:grid-cols-6 gap-1 bg-slate-950 p-1 rounded-xl border border-slate-800 text-[11px] font-semibold">
                 <button type="button" id="tabAiCaptionsBtn" onclick="switchAiTab('captions')" class="py-2 px-1 rounded-lg bg-slate-800 text-yellow-400 shadow transition flex items-center justify-center space-x-1 text-center">
                     <i class="fa-solid fa-closed-captioning"></i>
-                    <span>Phụ Đề CapCut</span>
+                    <span>Phụ Đề/Che Chữ</span>
                 </button>
                 <button type="button" id="tabAiDubbingBtn" onclick="switchAiTab('dubbing')" class="py-2 px-1 rounded-lg text-slate-400 hover:text-white transition flex items-center justify-center space-x-1 text-center">
                     <i class="fa-solid fa-microphone-lines"></i>
                     <span>Lồng Tiếng AI</span>
                 </button>
+                <button type="button" id="tabAiSilenceBtn" onclick="switchAiTab('silence')" class="py-2 px-1 rounded-lg text-slate-400 hover:text-white transition flex items-center justify-center space-x-1 text-center">
+                    <i class="fa-solid fa-scissors"></i>
+                    <span>Cắt Im Lặng</span>
+                </button>
+                <button type="button" id="tabAiSeoBtn" onclick="switchAiTab('seo')" class="py-2 px-1 rounded-lg text-slate-400 hover:text-white transition flex items-center justify-center space-x-1 text-center">
+                    <i class="fa-solid fa-rocket"></i>
+                    <span>SEO &amp; Caption</span>
+                </button>
                 <button type="button" id="tabAiSeparationBtn" onclick="switchAiTab('separation')" class="py-2 px-1 rounded-lg text-slate-400 hover:text-white transition flex items-center justify-center space-x-1 text-center">
                     <i class="fa-solid fa-music"></i>
-                    <span>Tách Beat/Vocal</span>
+                    <span>Beat/Vocal</span>
                 </button>
                 <button type="button" id="tabAiAntiCopyBtn" onclick="switchAiTab('anticopy')" class="py-2 px-1 rounded-lg text-slate-400 hover:text-white transition flex items-center justify-center space-x-1 text-center">
                     <i class="fa-solid fa-shield-halved"></i>
-                    <span>Lách Bản Quyền</span>
+                    <span>Anti-Copy</span>
                 </button>
             </div>
 
-            <!-- Tab 1: Phụ Đề CapCut -->
-            <div id="aiTabCaptions" class="space-y-3.5 text-xs">
-                <div>
-                    <label class="font-semibold text-white block mb-1">Phong Cách Chữ Hoạt Hình:</label>
-                    <select id="captionStylePreset" class="w-full bg-slate-950 border border-slate-700 text-white rounded-xl p-2.5 font-medium">
-                        <option value="capcut_yellow" selected>✨ Vàng Rực Rỡ CapCut (Chữ vàng, viền đen - Hút view nhất)</option>
-                        <option value="neon_green">⚡ Xanh Cyberpunk Neon (Trẻ trung, công nghệ)</option>
-                        <option value="modern_white">💎 Trắng Tinh Tế (Thanh lịch, phóng sự)</option>
-                    </select>
+            <!-- Tab 1: Phụ Đề CapCut & Che Chữ Cứng Video -->
+            <div id="aiTabCaptions" class="space-y-3 text-xs">
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div>
+                        <label class="font-semibold text-slate-300 block mb-1">Dịch phụ đề sang:</label>
+                        <select id="captionTargetLang" class="w-full bg-slate-950 border border-slate-700 text-amber-300 rounded-xl p-2 font-semibold">
+                            <option value="vi" selected>🇻🇳 Tiếng Việt (Tự dịch chuẩn)</option>
+                            <option value="keep">🌐 Giữ nguyên ngôn ngữ video</option>
+                            <option value="en">🇺🇸 Tiếng Anh (English)</option>
+                            <option value="zh">🇨🇳 Tiếng Trung</option>
+                            <option value="ja">🇯🇵 Tiếng Nhật</option>
+                            <option value="ko">🇰🇷 Tiếng Hàn</option>
+                            <option value="none">🚫 Không đốt chữ (Chỉ che chữ cũ)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="font-semibold text-slate-300 block mb-1">Kiểu chữ CapCut:</label>
+                        <select id="captionStylePreset" class="w-full bg-slate-950 border border-slate-700 text-white rounded-xl p-2 font-medium">
+                            <option value="capcut_yellow" selected>✨ Vàng Rực Rỡ CapCut</option>
+                            <option value="neon_green">⚡ Xanh Cyberpunk Neon</option>
+                            <option value="box_black">⬛ Nền Đen Dễ Đọc (Che Chữ)</option>
+                            <option value="modern_white">💎 Trắng Tinh Tế</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="font-semibold text-slate-300 block mb-1">Vị trí chữ mới:</label>
+                        <select id="captionPosition" class="w-full bg-slate-950 border border-slate-700 text-white rounded-xl p-2 font-medium">
+                            <option value="bottom" selected>Dưới Đáy (TikTok/Reels)</option>
+                            <option value="center">Giữa Tâm Video</option>
+                            <option value="top">Trên Đỉnh Video</option>
+                        </select>
+                    </div>
                 </div>
 
-                <div>
-                    <label class="font-semibold text-white block mb-1">Vị Trí Hiển Thị Phụ Đề:</label>
-                    <select id="captionPosition" class="w-full bg-slate-950 border border-slate-700 text-white rounded-xl p-2.5 font-medium">
-                        <option value="bottom" selected>Dưới Đáy Màn Hình (Chuẩn TikTok / Reels)</option>
-                        <option value="center">Giữa Tâm Video (Thu hút sự chú ý)</option>
-                        <option value="top">Trên Đỉnh Video</option>
-                    </select>
+                <!-- Bước 1: Tạo & Chỉnh Sửa SRT trực tiếp -->
+                <div class="p-3 rounded-xl bg-slate-950/90 border border-amber-500/25 space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="font-bold text-amber-300"><i class="fa-solid fa-file-lines mr-1"></i>Nội dung phụ đề SRT (có thể sửa tay trước khi xuất):</span>
+                        <button type="button" id="btnGenSrtPreview" onclick="generateAiSrtPreview()" class="px-3 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/35 text-amber-300 border border-amber-500/40 font-bold text-[11px] transition">
+                            <i class="fa-solid fa-microphone mr-1"></i>AI Nghe &amp; Tạo/Dịch SRT
+                        </button>
+                    </div>
+                    <textarea id="captionSrtEditor" rows="4" placeholder="Bấm 'AI Nghe & Tạo/Dịch SRT' để Groq/Gemini chép lời chuẩn xác từng câu, hoặc tự dán file .SRT vào đây..." class="w-full bg-slate-900 border border-slate-700 rounded-lg p-2 text-white font-mono text-[11px] focus:outline-none focus:border-amber-500"></textarea>
                 </div>
 
-                <!-- Checkbox skip existing -->
-                <div class="flex items-center space-x-2.5 bg-slate-950 p-3 rounded-xl border border-slate-800">
-                    <input type="checkbox" id="captionSkipIfExists" class="w-4 h-4 rounded text-emerald-500 bg-slate-800 border-slate-700 focus:ring-0 cursor-pointer" checked>
+                <!-- Che phụ đề cứng / che logo cũ trực quan trên Video -->
+                <div class="p-3 rounded-xl bg-slate-950/90 border border-slate-800 space-y-2">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <label class="inline-flex items-center space-x-2 cursor-pointer text-white font-bold">
+                            <input type="checkbox" id="aiBlurEnable" onchange="toggleAiBlurBox(this.checked)" class="w-4 h-4 accent-cyan-500 rounded">
+                            <span><i class="fa-solid fa-eye-slash text-cyan-400 mr-1"></i>Làm mờ che phụ đề cứng / logo cũ trên Video</span>
+                        </label>
+                        <select id="aiBlurStyle" onchange="drawAiBlurPreview()" class="bg-slate-800 border border-slate-700 rounded-lg px-2 py-1 text-white text-[11px]">
+                            <option value="blur" selected>Mờ Mịn (Gaussian Blur)</option>
+                            <option value="pixelate">Ô Điểm Ảnh (Pixelate)</option>
+                            <option value="black">Hộp Đen Đặc</option>
+                        </select>
+                    </div>
+                    <div id="aiBlurConfigWrap" class="hidden space-y-2">
+                        <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                            <span class="text-slate-400">Mẫu nhanh:</span>
+                            <button type="button" onclick="setAiBlurPreset(0.05, 0.78, 0.90, 0.16)" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700">Đáy chữ Trung/Anh (78-94%)</button>
+                            <button type="button" onclick="setAiBlurPreset(0.05, 0.84, 0.90, 0.13)" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700">Sát đáy (84-97%)</button>
+                            <button type="button" onclick="setAiBlurPreset(0.70, 0.03, 0.27, 0.12)" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-pink-300 border border-slate-700">Logo Góc Trên Phải</button>
+                            <span class="text-slate-500 ml-auto">Kéo trực tiếp khung trên ảnh!</span>
+                        </div>
+                        <div class="flex justify-center bg-black rounded-lg border border-slate-800 p-1">
+                            <canvas id="aiBlurPreviewCanvas" width="360" height="240" class="max-h-52 cursor-crosshair rounded"></canvas>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="flex items-center space-x-2.5 bg-slate-950 px-3 py-2 rounded-xl border border-slate-800">
+                    <input type="checkbox" id="captionSkipIfExists" class="w-4 h-4 rounded text-emerald-500 bg-slate-800 border-slate-700 cursor-pointer">
                     <label for="captionSkipIfExists" class="text-slate-300 text-xs cursor-pointer select-none">
-                        Không dịch / Không đè chữ nếu video <b>đã có sẵn phụ đề</b>
+                        Bỏ qua nếu video <b>đã gắn sẵn luồng phụ đề mềm</b> (khi không dùng che chữ)
                     </label>
                 </div>
 
@@ -1239,44 +1337,147 @@
                     <button onclick="closeModal('aiStudioModal')" class="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 text-xs font-semibold">Đóng</button>
                     <button id="btnRunCaptions" onclick="triggerAiCaptions()" class="px-5 py-2 rounded-lg bg-gradient-to-r from-amber-500 to-yellow-500 hover:from-amber-600 hover:to-yellow-600 text-slate-950 text-xs font-bold shadow-md shadow-yellow-500/20 flex items-center space-x-1.5">
                         <i class="fa-solid fa-wand-magic-sparkles"></i>
-                        <span>Tạo Phụ Đề CapCut Ngay</span>
+                        <span>Xuất Video &amp; Xem Trước Ngay</span>
                     </button>
                 </div>
             </div>
 
-            <!-- Tab 2: Lồng Tiếng Đa Vùng Miền -->
-            <div id="aiTabDubbing" class="space-y-3.5 text-xs hidden">
+            <!-- Tab 2: Lồng Tiếng Neural Đa Nền Tảng -->
+            <div id="aiTabDubbing" class="space-y-3 text-xs hidden">
                 <div class="p-3 rounded-xl bg-purple-500/10 border border-purple-500/20 text-purple-300 text-[11px] leading-relaxed">
-                    💡 <b>Tính năng:</b> Tự động nhận diện tiếng Trung (Douyin) hoặc tiếng Anh $\rightarrow$ Dịch sang Tiếng Việt $\rightarrow$ Đọc lồng tiếng truyền cảm và giữ lại 18% nhạc nền gốc.
+                    💡 <b>Lồng Tiếng Neural Thế Hệ Mới:</b> Tự nhận diện lời thoại &rarr; Dịch theo ngữ cảnh &rarr; Đọc giọng người thật (<b>Edge-TTS / Gemini 2.5 TTS / ElevenLabs</b>) khớp từng mốc thời gian và tự giảm nhạc nền gốc!
+                </div>
+
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                        <label class="font-semibold text-white block mb-1">Bộ Giọng Đọc AI:</label>
+                        <select id="dubbingVoiceEngine" class="w-full bg-slate-950 border border-slate-700 text-purple-300 rounded-xl p-2 font-semibold">
+                            <option value="auto" selected>⚡ Tự Động Tốt Nhất (Edge &rarr; Gemini)</option>
+                            <option value="edge_tts">🎙️ Edge-TTS Neural (Miễn phí, siêu mượt)</option>
+                            <option value="gemini_tts">✨ Gemini 2.5 Studio TTS (Dùng Key Gemini)</option>
+                            <option value="elevenlabs">🎭 ElevenLabs Studio (Cần Key TTS)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="font-semibold text-white block mb-1">Ngôn ngữ đọc ra:</label>
+                        <select id="dubbingTargetLang" class="w-full bg-slate-950 border border-slate-700 text-white rounded-xl p-2 font-medium">
+                            <option value="vi" selected>🇻🇳 Tiếng Việt</option>
+                            <option value="en">🇺🇸 Tiếng Anh (English)</option>
+                            <option value="zh">🇨🇳 Tiếng Trung</option>
+                            <option value="ja">🇯🇵 Tiếng Nhật</option>
+                            <option value="ko">🇰🇷 Tiếng Hàn</option>
+                            <option value="keep">🌐 Giữ nguyên ngôn ngữ video</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="font-semibold text-white block mb-1">Nhạc nền giữ lại (<span id="dubBgVolLbl">18%</span>):</label>
+                        <input type="range" id="dubbingBgVol" min="0" max="60" value="18" oninput="document.getElementById('dubBgVolLbl').textContent=this.value+'%'" class="w-full accent-purple-500 mt-2">
+                    </div>
                 </div>
 
                 <div>
-                    <label class="font-semibold text-white block mb-1">Chọn Giọng Đọc AI & Vùng Miền:</label>
+                    <label class="font-semibold text-white block mb-1">Nhân Vật / Giọng Đọc:</label>
                     <select id="dubbingVoiceType" class="w-full bg-slate-950 border border-slate-700 text-white rounded-xl p-2.5 font-medium">
-                        <option value="male_north" selected>👨 Nam Miền Bắc (Trầm ấm, review phim / kể chuyện)</option>
-                        <option value="female_north">👩 Nữ Miền Bắc (Chuẩn MC truyền hình, truyền cảm)</option>
-                        <option value="female_sweet">👧 Nữ Trẻ Trung (Ngọt ngào, vlog cuộc sống, bán hàng)</option>
-                        <option value="male_dynamic">🧑 Nam Năng Động (Nhanh nhẹn, tin tức xu hướng)</option>
+                        <option value="vi_female" selected>👩 Hoài My — Nữ Miền Bắc (Chuẩn MC, Review cực hay)</option>
+                        <option value="vi_male">👨 Nam Minh — Nam Miền Bắc (Trầm ấm, Kể chuyện / Tin tức)</option>
+                        <option value="vi_sweet">👧 Nữ Ngọt Ngào Nhanh Nhẹ (+6% tốc độ, Vlog / Bán hàng)</option>
+                        <option value="vi_dynamic">🧑 Nam Năng Động (+8% tốc độ, Short kịch tính)</option>
+                        <option value="en_female">🇺🇸 Jenny — Nữ Tiếng Anh Mỹ</option>
+                        <option value="en_male">🇺🇸 Guy — Nam Tiếng Anh Mỹ</option>
                     </select>
                 </div>
 
-                <div class="flex items-center justify-between p-3 rounded-xl bg-slate-950 border border-slate-800">
-                    <div>
-                        <div class="font-semibold text-white">Chế Độ Bật / Tắt Lồng Tiếng</div>
-                        <div class="text-[11px] text-slate-400">Bật để kích hoạt quy trình dịch và lồng tiếng</div>
-                    </div>
-                    <label class="relative inline-flex items-center cursor-pointer">
-                        <input type="checkbox" id="dubbingEnabledToggle" class="sr-only peer" checked>
-                        <div class="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-purple-500"></div>
-                    </label>
-                </div>
+                <label class="flex items-center space-x-2 p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-300 cursor-pointer">
+                    <input type="checkbox" id="dubUseTab1Extras" checked class="w-4 h-4 accent-purple-500 rounded">
+                    <span>Tự động áp dụng luôn <b>SRT đã sửa</b> và <b>Vùng Che Chữ</b> ở Tab 1 (nếu có)</span>
+                </label>
 
                 <div class="flex justify-end space-x-2 pt-2 border-t border-slate-800">
                     <button onclick="closeModal('aiStudioModal')" class="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 text-xs font-semibold">Đóng</button>
                     <button id="btnRunDubbing" onclick="triggerAiDubbing()" class="px-5 py-2 rounded-lg bg-gradient-to-r from-purple-500 to-indigo-500 hover:from-purple-600 hover:to-indigo-600 text-white text-xs font-bold shadow-md shadow-purple-500/20 flex items-center space-x-1.5">
                         <i class="fa-solid fa-microphone-lines"></i>
-                        <span>Bắt Đầu Lồng Tiếng</span>
+                        <span>Lồng Tiếng &amp; Xem Trước Ngay</span>
                     </button>
+                </div>
+            </div>
+
+            <!-- Tab 3: Cắt Khoảng Lặng Thông Minh (Silence Trimmer) -->
+            <div id="aiTabSilence" class="space-y-3.5 text-xs hidden">
+                <div class="p-3 rounded-xl bg-sky-500/10 border border-sky-500/25 text-sky-300 text-[11px] leading-relaxed">
+                    ✂️ <b>Auto Silence Trimmer:</b> FFmpeg tự động quét các đoạn im lặng, ngập ngừng &ge; 0.45 giây rồi cắt gọt đồng bộ cả hình lẫn tiếng để nhịp video nhanh gọn chuẩn TikTok/Shorts!
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div>
+                        <label class="font-semibold text-white block mb-1">Ngưỡng nhận im lặng:</label>
+                        <select id="trimNoiseDb" class="w-full bg-slate-950 border border-slate-700 text-white rounded-xl p-2">
+                            <option value="-28">-28 dB (Cắt mạnh cả tạp âm nhỏ)</option>
+                            <option value="-32" selected>-32 dB (Chuẩn cân bằng)</option>
+                            <option value="-38">-38 dB (Chỉ cắt đoạn tắt hẳn tiếng)</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="font-semibold text-white block mb-1">Độ dài khoảng lặng tối thiểu:</label>
+                        <select id="trimMinSec" class="w-full bg-slate-950 border border-slate-700 text-white rounded-xl p-2">
+                            <option value="0.35">0.35 giây (Nhịp siêu nhanh)</option>
+                            <option value="0.45" selected>0.45 giây (Chuẩn Review)</option>
+                            <option value="0.70">0.70 giây (Tự nhiên nhẹ nhàng)</option>
+                        </select>
+                    </div>
+                    <div class="flex items-end pb-1">
+                        <label class="inline-flex items-center space-x-2 text-slate-300 cursor-pointer p-2 rounded-lg bg-slate-950 border border-slate-800 w-full">
+                            <input type="checkbox" id="trimCrop916" class="w-4 h-4 accent-sky-500">
+                            <span>Xuất luôn khung dọc 9:16</span>
+                        </label>
+                    </div>
+                </div>
+                <div id="silenceTrimResult" class="hidden p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-center space-y-2"></div>
+                <div class="flex justify-end space-x-2 pt-2 border-t border-slate-800">
+                    <button onclick="closeModal('aiStudioModal')" class="px-4 py-2 rounded-lg bg-slate-800 text-slate-300 hover:bg-slate-700 text-xs font-semibold">Đóng</button>
+                    <button id="btnRunSilenceTrim" onclick="triggerAiSilenceTrim()" class="px-5 py-2 rounded-lg bg-gradient-to-r from-sky-500 to-blue-600 hover:from-sky-600 hover:to-blue-700 text-white text-xs font-bold flex items-center space-x-1.5">
+                        <i class="fa-solid fa-scissors"></i>
+                        <span>Cắt Khoảng Lặng &amp; Xem Thử</span>
+                    </button>
+                </div>
+            </div>
+
+            <!-- Tab 4: AI Viết Title, Caption, Hashtag & Prompt Thumbnail -->
+            <div id="aiTabSeo" class="space-y-3 text-xs hidden">
+                <div class="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-orange-500/10 border border-orange-500/25">
+                    <span class="text-orange-200 text-[11px]"><i class="fa-solid fa-rocket text-orange-400 mr-1"></i>Gemini &amp; Groq tự nghe nội dung video để viết Title YouTube, Caption TikTok, Tags &amp; Prompt Thumbnail!</span>
+                    <div class="flex items-center space-x-2">
+                        <select id="seoTargetLang" class="bg-slate-950 border border-slate-700 text-white rounded-lg px-2 py-1 text-xs">
+                            <option value="vi" selected>🇻🇳 Tiếng Việt</option>
+                            <option value="en">🇺🇸 English</option>
+                            <option value="zh">🇨🇳 中文</option>
+                        </select>
+                        <button type="button" id="btnRunSeo" onclick="triggerAiSeoGenerator()" class="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-orange-500 to-rose-500 hover:from-orange-600 hover:to-rose-600 text-white font-bold text-xs flex items-center space-x-1">
+                            <i class="fa-solid fa-wand-magic-sparkles"></i><span>Tạo Ngay</span>
+                        </button>
+                    </div>
+                </div>
+                <div id="seoResultFields" class="hidden space-y-2.5">
+                    <div>
+                        <div class="flex justify-between mb-1"><b class="text-slate-300">Title YouTube / Shorts:</b><button type="button" onclick="copyFieldText('seoYoutubeTitle')" class="text-emerald-400 hover:underline">Copy</button></div>
+                        <input id="seoYoutubeTitle" type="text" class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white font-semibold">
+                    </div>
+                    <div>
+                        <div class="flex justify-between mb-1"><b class="text-slate-300">Caption Viral TikTok / Facebook Reels:</b><button type="button" onclick="copyFieldText('seoTiktokCaption')" class="text-emerald-400 hover:underline">Copy</button></div>
+                        <textarea id="seoTiktokCaption" rows="2" class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white"></textarea>
+                    </div>
+                    <div>
+                        <div class="flex justify-between mb-1"><b class="text-slate-300">Mô tả YouTube + Hashtag:</b><button type="button" onclick="copyFieldText('seoYoutubeDesc')" class="text-emerald-400 hover:underline">Copy</button></div>
+                        <textarea id="seoYoutubeDesc" rows="3" class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white"></textarea>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                            <div class="flex justify-between mb-1"><b class="text-slate-300">Tags SEO:</b><button type="button" onclick="copyFieldText('seoTags')" class="text-emerald-400 hover:underline">Copy</button></div>
+                            <input id="seoTags" type="text" class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-slate-200">
+                        </div>
+                        <div>
+                            <div class="flex justify-between mb-1"><b class="text-slate-300">Prompt Vẽ Thumbnail AI:</b><button type="button" onclick="copyFieldText('seoThumbPrompt')" class="text-emerald-400 hover:underline">Copy</button></div>
+                            <input id="seoThumbPrompt" type="text" class="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-slate-200 font-mono text-[11px]">
+                        </div>
+                    </div>
                 </div>
             </div>
 

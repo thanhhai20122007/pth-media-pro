@@ -3,6 +3,7 @@ bin/
 downloads/
 data/*.db*
 data/*.txt
+data/*.json
 !data/cookies.txt
 profiles/
 models/

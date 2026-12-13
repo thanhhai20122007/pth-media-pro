@@ -29,6 +29,7 @@ DATA_DIR = os.path.join(BASE_DIR, "data")
 RAW_DIR = os.path.join(DATA_DIR, "raw")
 DB_PATH = os.path.join(DATA_DIR, "tasks.db")
 COOKIE_FILE = os.path.join(DATA_DIR, "cookies.txt")
+API_KEYS_FILE = os.path.join(DATA_DIR, "api_keys.json")
 
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 LOGO_PATH = os.path.join(ASSETS_DIR, "logo.png")

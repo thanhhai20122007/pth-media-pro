@@ -1627,7 +1627,126 @@ function openModal(id) {
     el.classList.remove('hidden');
     if (id === 'settingsModal') {
         loadCookieStatus();
+        loadAiKeysStatus();
     }
+}
+
+// ==================== TRUNG TÂM QUẢN LÝ API KEY AI ====================
+async function loadAiKeysStatus() {
+    try {
+        const res = await fetch('/api/ai/keys');
+        if (!res.ok) return;
+        const data = await res.json();
+        renderAiKeysSummary(data);
+    } catch (_) {}
+}
+
+function renderAiKeysSummary(data) {
+    const encBadge = document.getElementById('aiEncoderBadge');
+    if (encBadge && data.encoder) {
+        encBadge.textContent = data.encoder;
+    }
+    const sumEl = document.getElementById('aiKeyVaultSummary');
+    const listEl = document.getElementById('aiKeysMaskedList');
+    const provs = data?.providers || {};
+    const cfg = [
+        { k: 'groq', name: 'Groq Whisper/LLM', cls: 'text-emerald-300 border-emerald-500/30 bg-emerald-500/10' },
+        { k: 'gemini', name: 'Gemini Studio', cls: 'text-sky-300 border-sky-500/30 bg-sky-500/10' },
+        { k: 'elevenlabs', name: 'ElevenLabs TTS', cls: 'text-purple-300 border-purple-500/30 bg-purple-500/10' },
+    ];
+    if (sumEl) {
+        sumEl.innerHTML = cfg.map(c => {
+            const p = provs[c.k] || { total: 0, live: 0 };
+            return `<div class="p-2 rounded-lg border ${c.cls} text-center">
+                <div class="font-bold truncate">${c.name}</div>
+                <div class="text-white font-extrabold">${p.live} / ${p.total} sống</div>
+            </div>`;
+        }).join('');
+    }
+    if (listEl) {
+        const rows = [];
+        cfg.forEach(c => {
+            const items = (provs[c.k]?.keys) || [];
+            items.forEach(it => {
+                const stColor = it.status === 'live' ? 'text-emerald-400' : (it.status === 'missing_permission' ? 'text-amber-400' : (it.status === 'invalid' ? 'text-rose-400' : 'text-slate-400'));
+                const delBtn = it.source === 'local'
+                    ? `<button type="button" onclick="deleteAiKeyItem('${c.k}', ${it.index})" class="text-slate-500 hover:text-rose-400 ml-1" title="Xóa key"><i class="fa-solid fa-xmark"></i></button>`
+                    : '';
+                rows.push(`<div class="flex items-center justify-between bg-slate-950/90 px-2 py-1 rounded border border-slate-800 gap-1">
+                    <span class="truncate text-slate-300"><b class="uppercase text-indigo-300">${c.k}</b> ${it.note ? '(' + it.note + ')' : ''} <code class="text-slate-400">${it.masked}</code></span>
+                    <span class="${stColor} font-bold whitespace-nowrap flex items-center">${it.status}${it.last_error ? ' • ' + it.last_error.slice(0, 26) : ''}${delBtn}</span>
+                </div>`);
+            });
+        });
+        listEl.innerHTML = rows.join('');
+        listEl.classList.toggle('hidden', rows.length === 0);
+    }
+}
+
+async function saveBulkAiKeys() {
+    const inp = document.getElementById('aiKeysBulkInput');
+    const txt = inp?.value.trim() || '';
+    if (!txt) {
+        showToast('Hãy dán ít nhất 1 API key Groq / Gemini / ElevenLabs!', 'warning');
+        return;
+    }
+    const btn = document.getElementById('btnSaveAiKeys');
+    if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i>Đang kiểm tra...'; }
+    try {
+        const res = await fetch('/api/ai/keys', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ raw_text: txt, provider: 'auto', verify: true }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+            if (inp) inp.value = '';
+            renderAiKeysSummary(data);
+            showToast(`✅ Đã thêm ${data.total_added || 0} API key mới & kiểm tra trạng thái!`, 'success');
+        } else {
+            showToast(data.detail || 'Lỗi lưu key', 'error');
+        }
+    } catch (_) {
+        showToast('Lỗi kết nối khi lưu API key', 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fa-solid fa-plus mr-1"></i>Lưu &amp; Kiểm Tra Key'; }
+    }
+}
+
+async function testAllAiKeys() {
+    const btn = document.getElementById('btnTestAiKeys');
+    if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i>Đang test...'; }
+    try {
+        const res = await fetch('/api/ai/keys/test', { method: 'POST' });
+        const data = await res.json();
+        if (res.ok) {
+            renderAiKeysSummary(data);
+            showToast('✅ Đã kiểm tra xong toàn bộ API Key!', 'success');
+        }
+    } catch (_) {
+        showToast('Lỗi kiểm tra key', 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fa-solid fa-rotate mr-1"></i>Kiểm Tra Lại'; }
+    }
+}
+
+async function clearInvalidAiKeys() {
+    try {
+        const res = await fetch('/api/ai/keys/clear-invalid', { method: 'POST' });
+        const data = await res.json();
+        if (res.ok) {
+            renderAiKeysSummary(data);
+            showToast(`Đã dọn ${data.removed || 0} key bị lỗi hoặc thiếu quyền`, 'info');
+        }
+    } catch (_) {}
+}
+
+async function deleteAiKeyItem(provider, index) {
+    try {
+        const res = await fetch(`/api/ai/keys/${provider}/${index}`, { method: 'DELETE' });
+        const data = await res.json();
+        if (res.ok) renderAiKeysSummary(data);
+    } catch (_) {}
 }
 
 function closeModal(id) {
@@ -1784,50 +1903,221 @@ function copyMobileUrl() {
 let currentAiTaskId = null;
 let currentHighlightsTaskId = null;
 let currentAntiCopyDownloadUrl = '';
+let aiBlurBox = { x: 0.05, y: 0.78, w: 0.90, h: 0.16 };
+let aiBlurFrameImg = null;
+let aiBlurDragging = false;
+let aiBlurDragStart = null;
 
-function openAiStudio(taskId, defaultTab = 'captions') {
+function initAiBlurCanvasListeners() {
+    const cv = document.getElementById('aiBlurPreviewCanvas');
+    if (!cv || cv.dataset.bound === '1') return;
+    cv.dataset.bound = '1';
+
+    const getNorm = (e) => {
+        const r = cv.getBoundingClientRect();
+        const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+        const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+        return {
+            x: Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width))),
+            y: Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height))),
+        };
+    };
+
+    const onDown = (e) => {
+        aiBlurDragging = true;
+        aiBlurDragStart = getNorm(e);
+    };
+    const onMove = (e) => {
+        if (!aiBlurDragging || !aiBlurDragStart) return;
+        const cur = getNorm(e);
+        aiBlurBox = {
+            x: Math.min(aiBlurDragStart.x, cur.x),
+            y: Math.min(aiBlurDragStart.y, cur.y),
+            w: Math.max(0.04, Math.abs(cur.x - aiBlurDragStart.x)),
+            h: Math.max(0.03, Math.abs(cur.y - aiBlurDragStart.y)),
+        };
+        drawAiBlurPreview();
+    };
+    const onUp = () => { aiBlurDragging = false; };
+
+    cv.addEventListener('mousedown', onDown);
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    cv.addEventListener('touchstart', onDown, { passive: true });
+    cv.addEventListener('touchmove', onMove, { passive: true });
+    cv.addEventListener('touchend', onUp);
+}
+
+function toggleAiBlurBox(show) {
+    const wrap = document.getElementById('aiBlurConfigWrap');
+    if (wrap) wrap.classList.toggle('hidden', !show);
+    if (show) {
+        initAiBlurCanvasListeners();
+        loadAiBlurFrameImage();
+    }
+}
+
+function setAiBlurPreset(x, y, w, h) {
+    aiBlurBox = { x, y, w, h };
+    drawAiBlurPreview();
+}
+
+function loadAiBlurFrameImage() {
+    if (!currentAiTaskId) return;
+    const img = new Image();
+    img.onload = () => {
+        aiBlurFrameImg = img;
+        const cv = document.getElementById('aiBlurPreviewCanvas');
+        if (cv) {
+            const maxH = 220;
+            const scale = Math.min(340 / img.width, maxH / img.height);
+            cv.width = Math.max(120, Math.round(img.width * scale));
+            cv.height = Math.max(120, Math.round(img.height * scale));
+        }
+        drawAiBlurPreview();
+    };
+    img.src = `/api/tasks/${currentAiTaskId}/frame?t=${Date.now()}`;
+}
+
+function drawAiBlurPreview() {
+    const cv = document.getElementById('aiBlurPreviewCanvas');
+    if (!cv) return;
+    const ctx = cv.getContext('2d');
+    const W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+
+    if (aiBlurFrameImg) {
+        ctx.drawImage(aiBlurFrameImg, 0, 0, W, H);
+    } else {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = '#64748b';
+        ctx.font = '12px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Khung hình mẫu Video', W / 2, H / 2);
+    }
+
+    const bx = aiBlurBox.x * W, by = aiBlurBox.y * H, bw = aiBlurBox.w * W, bh = aiBlurBox.h * H;
+    const style = document.getElementById('aiBlurStyle')?.value || 'blur';
+    ctx.save();
+    if (style === 'black') {
+        ctx.fillStyle = 'rgba(0,0,0,0.88)';
+    } else {
+        ctx.fillStyle = 'rgba(15,23,42,0.55)';
+    }
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([5, 3]);
+    ctx.strokeRect(bx, by, bw, bh);
+    ctx.fillStyle = '#22d3ee';
+    ctx.font = 'bold 10px sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(`CHE VÙNG (${style.toUpperCase()})`, bx + bw / 2, by + bh / 2 + 3);
+    ctx.restore();
+}
+
+async function openAiStudio(taskId, defaultTab = 'captions') {
     currentAiTaskId = taskId;
-    // Ẩn kết quả cũ khi mở modal
-    const sepRes = document.getElementById('separationResultContainer');
-    if (sepRes) sepRes.classList.add('hidden');
-    const acRes = document.getElementById('antiCopyResultContainer');
-    if (acRes) acRes.classList.add('hidden');
+    aiBlurFrameImg = null;
+    document.getElementById('separationResultContainer')?.classList.add('hidden');
+    document.getElementById('antiCopyResultContainer')?.classList.add('hidden');
+    document.getElementById('silenceTrimResult')?.classList.add('hidden');
+    document.getElementById('seoResultFields')?.classList.add('hidden');
+
+    const srtEl = document.getElementById('captionSrtEditor');
+    if (srtEl) srtEl.value = '';
+    try {
+        const r = await fetch(`/api/ai/srt/${taskId}`);
+        const d = await r.json();
+        if (d.exists && d.srt_text && srtEl) srtEl.value = d.srt_text;
+    } catch (_) {}
+
+    if (document.getElementById('aiBlurEnable')?.checked) {
+        loadAiBlurFrameImage();
+    }
 
     switchAiTab(defaultTab);
     openModal('aiStudioModal');
 }
 
 function switchAiTab(tab) {
-    const tabs = ['Captions', 'Dubbing', 'Separation', 'AntiCopy'];
+    const tabs = ['Captions', 'Dubbing', 'Silence', 'Seo', 'Separation', 'AntiCopy'];
+    const colors = {
+        captions: 'text-yellow-400',
+        dubbing: 'text-purple-400',
+        silence: 'text-sky-400',
+        seo: 'text-orange-400',
+        separation: 'text-teal-400',
+        anticopy: 'text-rose-400',
+    };
     tabs.forEach(t => {
         const div = document.getElementById(`aiTab${t}`);
         const btn = document.getElementById(`tabAi${t}Btn`);
         if (t.toLowerCase() === tab.toLowerCase()) {
-            if (div) div.classList.remove('hidden');
-            if (btn) {
-                let colorClass = 'text-yellow-400';
-                if (tab === 'dubbing') colorClass = 'text-purple-400';
-                else if (tab === 'separation') colorClass = 'text-teal-400';
-                else if (tab === 'anticopy') colorClass = 'text-rose-400';
-                btn.className = `py-2 px-1 rounded-lg bg-slate-800 ${colorClass} shadow transition flex items-center justify-center space-x-1 text-center`;
-            }
+            div?.classList.remove('hidden');
+            if (btn) btn.className = `py-2 px-1 rounded-lg bg-slate-800 ${colors[t.toLowerCase()] || 'text-white'} shadow transition flex items-center justify-center space-x-1 text-center`;
         } else {
-            if (div) div.classList.add('hidden');
+            div?.classList.add('hidden');
             if (btn) btn.className = 'py-2 px-1 rounded-lg text-slate-400 hover:text-white transition flex items-center justify-center space-x-1 text-center';
         }
     });
+}
+
+function _getAiBlurPayload() {
+    if (!document.getElementById('aiBlurEnable')?.checked) return null;
+    return {
+        x: Number(aiBlurBox.x.toFixed(4)),
+        y: Number(aiBlurBox.y.toFixed(4)),
+        w: Number(aiBlurBox.w.toFixed(4)),
+        h: Number(aiBlurBox.h.toFixed(4)),
+        style: document.getElementById('aiBlurStyle')?.value || 'blur',
+    };
+}
+
+async function generateAiSrtPreview() {
+    if (!currentAiTaskId) return;
+    const btn = document.getElementById('btnGenSrtPreview');
+    const srtEl = document.getElementById('captionSrtEditor');
+    const tgtLang = document.getElementById('captionTargetLang')?.value || 'vi';
+    if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i>Đang nghe & dịch...'; }
+    try {
+        const res = await fetch('/api/ai/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                task_id: currentAiTaskId,
+                target_lang: (tgtLang === 'none' ? 'keep' : tgtLang),
+                existing_srt: srtEl?.value.trim() || null,
+            }),
+        });
+        const data = await res.json();
+        if (res.ok && data.srt_text !== undefined) {
+            if (srtEl) srtEl.value = data.srt_text;
+            showToast(`✅ Đã tạo ${data.segment_count} dòng phụ đề (${data.engine})! Bạn có thể sửa chữ rồi bấm Xuất Video.`, 'success');
+        } else {
+            showToast(data.detail || 'Không thể nhận diện phụ đề', 'error');
+        }
+    } catch (_) {
+        showToast('Lỗi kết nối máy chủ khi tạo SRT', 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fa-solid fa-microphone mr-1"></i>AI Nghe &amp; Tạo/Dịch SRT'; }
+    }
 }
 
 async function triggerAiCaptions() {
     if (!currentAiTaskId) return;
     const style = document.getElementById('captionStylePreset')?.value || 'capcut_yellow';
     const pos = document.getElementById('captionPosition')?.value || 'bottom';
-    const skip = document.getElementById('captionSkipIfExists')?.checked ?? true;
+    const skip = document.getElementById('captionSkipIfExists')?.checked ?? false;
+    const tgtLang = document.getElementById('captionTargetLang')?.value || 'vi';
+    const srtTxt = document.getElementById('captionSrtEditor')?.value.trim() || null;
+    const blurRect = _getAiBlurPayload();
     const btn = document.getElementById('btnRunCaptions');
 
     if (btn) {
         btn.disabled = true;
-        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1"></i> Đang nhận diện & tạo chữ...`;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1"></i> Đang render phụ đề & che chữ...`;
     }
 
     try {
@@ -1838,41 +2128,47 @@ async function triggerAiCaptions() {
                 task_id: currentAiTaskId,
                 style_preset: style,
                 position: pos,
-                skip_if_exists: skip
+                skip_if_exists: skip,
+                target_lang: tgtLang,
+                srt_text: srtTxt,
+                blur_rect: blurRect,
+                sync: true,
             })
         });
         const data = await res.json();
         if (res.ok) {
-            showToast('🚀 Đang chạy tạo phụ đề CapCut trong nền...', 'info');
+            showToast('✅ Đã xuất xong video phụ đề / che chữ! Đang mở trình xem trước...', 'success');
+            const tid = currentAiTaskId;
             closeModal('aiStudioModal');
-            loadTasks();
+            await loadTasks();
+            openPlayerEditor(tid, data.variant || 'captioned', false);
         } else {
-            showToast(data.detail || 'Lỗi khi kích hoạt tạo phụ đề', 'error');
+            showToast(data.detail || 'Lỗi khi tạo phụ đề', 'error');
         }
     } catch (e) {
         showToast('Lỗi kết nối máy chủ', 'error');
     } finally {
         if (btn) {
             btn.disabled = false;
-            btn.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles mr-1"></i> Tạo Phụ Đề CapCut Ngay`;
+            btn.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles mr-1"></i> Xuất Video &amp; Xem Trước Ngay`;
         }
     }
 }
 
 async function triggerAiDubbing() {
     if (!currentAiTaskId) return;
-    const isEnabled = document.getElementById('dubbingEnabledToggle')?.checked ?? true;
-    if (!isEnabled) {
-        showToast('Chế độ lồng tiếng đang tắt. Vui lòng gạt công tắc BẬT để dùng!', 'warning');
-        return;
-    }
-
-    const voice = document.getElementById('dubbingVoiceType')?.value || 'male_north';
+    const voice = document.getElementById('dubbingVoiceType')?.value || 'vi_female';
+    const engine = document.getElementById('dubbingVoiceEngine')?.value || 'auto';
+    const tgtLang = document.getElementById('dubbingTargetLang')?.value || 'vi';
+    const bgVol = (parseInt(document.getElementById('dubbingBgVol')?.value || '18', 10)) / 100.0;
+    const useExtras = document.getElementById('dubUseTab1Extras')?.checked ?? true;
+    const srtTxt = useExtras ? (document.getElementById('captionSrtEditor')?.value.trim() || null) : null;
+    const blurRect = useExtras ? _getAiBlurPayload() : null;
     const btn = document.getElementById('btnRunDubbing');
 
     if (btn) {
         btn.disabled = true;
-        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1"></i> Đang dịch & lồng tiếng...`;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-1"></i> Đang dịch & lồng tiếng AI...`;
     }
 
     try {
@@ -1881,25 +2177,106 @@ async function triggerAiDubbing() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 task_id: currentAiTaskId,
-                voice_type: voice
+                voice_type: voice,
+                voice_engine: engine,
+                target_lang: tgtLang,
+                bg_volume: bgVol,
+                srt_text: srtTxt,
+                blur_rect: blurRect,
+                sync: true,
             })
         });
         const data = await res.json();
         if (res.ok) {
-            showToast('🎙️ Đang dịch và lồng tiếng AI trong nền...', 'info');
+            showToast('🎙️ Đã lồng tiếng AI thành công! Đang mở trình xem trước...', 'success');
+            const tid = currentAiTaskId;
             closeModal('aiStudioModal');
-            loadTasks();
+            await loadTasks();
+            openPlayerEditor(tid, data.variant || 'dubbed', false);
         } else {
-            showToast(data.detail || 'Lỗi khi kích hoạt lồng tiếng', 'error');
+            showToast(data.detail || 'Lỗi khi lồng tiếng', 'error');
         }
     } catch (e) {
         showToast('Lỗi kết nối máy chủ', 'error');
     } finally {
         if (btn) {
             btn.disabled = false;
-            btn.innerHTML = `<i class="fa-solid fa-microphone-lines mr-1"></i> Bắt Đầu Lồng Tiếng`;
+            btn.innerHTML = `<i class="fa-solid fa-microphone-lines mr-1"></i> Lồng Tiếng &amp; Xem Trước Ngay`;
         }
     }
+}
+
+async function triggerAiSilenceTrim() {
+    if (!currentAiTaskId) return;
+    const noiseDb = parseFloat(document.getElementById('trimNoiseDb')?.value || '-32');
+    const minSec = parseFloat(document.getElementById('trimMinSec')?.value || '0.45');
+    const crop916 = document.getElementById('trimCrop916')?.checked ?? false;
+    const btn = document.getElementById('btnRunSilenceTrim');
+    const resEl = document.getElementById('silenceTrimResult');
+
+    if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i>Đang cắt khoảng lặng...'; }
+    try {
+        const res = await fetch('/api/ai/silence-trim', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ task_id: currentAiTaskId, noise_db: noiseDb, min_silence: minSec, crop_916: crop916 }),
+        });
+        const data = await res.json();
+        if (res.ok) {
+            if (resEl) {
+                resEl.classList.remove('hidden');
+                resEl.innerHTML = `✅ Đã cắt bỏ <b>${data.removed_sec}s</b> im lặng (còn ${data.new_duration}s) &rarr;
+                    <button type="button" onclick="const tid=currentAiTaskId; closeModal('aiStudioModal'); openPlayerEditor(tid, 'trimmed', false)" class="ml-2 px-3 py-1 rounded bg-emerald-600 text-white font-bold">Xem Thử Ngay</button>`;
+            }
+            showToast(`✂️ Đã cắt bỏ ${data.removed_sec}s khoảng lặng!`, 'success');
+            loadTasks();
+        } else {
+            showToast(data.detail || 'Lỗi cắt khoảng lặng', 'error');
+        }
+    } catch (_) {
+        showToast('Lỗi kết nối khi cắt khoảng lặng', 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fa-solid fa-scissors mr-1"></i>Cắt Khoảng Lặng &amp; Xem Thử'; }
+    }
+}
+
+async function triggerAiSeoGenerator() {
+    if (!currentAiTaskId) return;
+    const lang = document.getElementById('seoTargetLang')?.value || 'vi';
+    const srtTxt = document.getElementById('captionSrtEditor')?.value.trim() || null;
+    const btn = document.getElementById('btnRunSeo');
+    const fields = document.getElementById('seoResultFields');
+    if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-1"></i>Đang viết SEO...'; }
+    try {
+        const res = await fetch('/api/ai/seo', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ task_id: currentAiTaskId, target_lang: lang, srt_text: srtTxt }),
+        });
+        const js = await res.json();
+        if (res.ok && js.data) {
+            const d = js.data;
+            if (document.getElementById('seoYoutubeTitle')) document.getElementById('seoYoutubeTitle').value = d.youtube_title || '';
+            if (document.getElementById('seoTiktokCaption')) document.getElementById('seoTiktokCaption').value = d.tiktok_caption || '';
+            if (document.getElementById('seoYoutubeDesc')) document.getElementById('seoYoutubeDesc').value = d.youtube_description || '';
+            if (document.getElementById('seoTags')) document.getElementById('seoTags').value = Array.isArray(d.tags) ? d.tags.join(', ') : (d.tags || '');
+            if (document.getElementById('seoThumbPrompt')) document.getElementById('seoThumbPrompt').value = d.thumbnail_prompt || '';
+            fields?.classList.remove('hidden');
+            showToast('🚀 AI đã viết xong bộ SEO Viral + Prompt Thumbnail!', 'success');
+        } else {
+            showToast(js.detail || 'Lỗi AI SEO', 'error');
+        }
+    } catch (_) {
+        showToast('Lỗi kết nối khi viết SEO', 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fa-solid fa-wand-magic-sparkles mr-1"></i><span>Tạo Ngay</span>'; }
+    }
+}
+
+function copyFieldText(elId) {
+    const el = document.getElementById(elId);
+    if (!el || !el.value) return;
+    navigator.clipboard.writeText(el.value).then(() => showToast('📋 Đã copy vào bộ nhớ tạm!', 'success')).catch(() => {});
 }
 
 async function triggerAiAudioSeparation() {

@@ -1,8 +1,10 @@
 import os
+import sys
 import subprocess
 import time
 import tempfile
 import shutil
+import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, Any, Optional, Callable, List
@@ -14,6 +16,67 @@ from core.config import (
     LOGO_PATH,
     CUSTOM_LOGO_PATH,
 )
+
+
+_HW_ENC_LOCK = threading.Lock()
+_CACHED_HW_ENC: Optional[str] = None
+
+
+def _detect_best_h264_encoder() -> str:
+    """Tự động dò card đồ họa GPU (NVIDIA NVENC / Intel QSV / AMD AMF) trên PC bằng smoke test 0.1s."""
+    global _CACHED_HW_ENC
+    if _CACHED_HW_ENC is not None:
+        return _CACHED_HW_ENC
+    with _HW_ENC_LOCK:
+        if _CACHED_HW_ENC is not None:
+            return _CACHED_HW_ENC
+        # Trên Render Docker Cloud dùng CPU libx264 nhẹ ổn định
+        if os.environ.get("PORT") and sys.platform != "win32":
+            _CACHED_HW_ENC = "libx264"
+            return _CACHED_HW_ENC
+        try:
+            enc_out = subprocess.check_output([FFMPEG_EXE, "-hide_banner", "-encoders"], stderr=subprocess.DEVNULL, timeout=5).decode(errors="ignore")
+            for cand in ("h264_nvenc", "h264_qsv", "h264_amf"):
+                if cand in enc_out:
+                    test_cmd = [
+                        FFMPEG_EXE, "-y", "-f", "lavfi", "-i", "color=black:s=128x128:d=0.1",
+                        "-frames:v", "2", "-c:v", cand, "-pix_fmt", "yuv420p", "-f", "null", "-",
+                    ]
+                    p = subprocess.run(test_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                    if p.returncode == 0:
+                        _CACHED_HW_ENC = cand
+                        print(f"[Processor] 🚀 Đã kích hoạt tăng tốc phần cứng GPU: {cand}")
+                        return _CACHED_HW_ENC
+        except Exception:
+            pass
+        _CACHED_HW_ENC = "libx264"
+        return _CACHED_HW_ENC
+
+
+def get_active_encoder_name() -> str:
+    enc = _detect_best_h264_encoder()
+    labels = {
+        "h264_nvenc": "GPU NVIDIA (h264_nvenc)",
+        "h264_qsv": "GPU Intel QuickSync (h264_qsv)",
+        "h264_amf": "GPU AMD (h264_amf)",
+        "libx264": "CPU Đa Luồng (libx264)",
+    }
+    return labels.get(enc, enc)
+
+
+def get_h264_encoder_args(crf: int = 22, preset: str = "veryfast", stillimage: bool = False) -> List[str]:
+    """Trả về tham số encode chuẩn tối ưu cho GPU hoặc CPU hiện có."""
+    enc = "libx264" if stillimage else _detect_best_h264_encoder()
+    if enc == "h264_nvenc":
+        return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf)]
+    if enc == "h264_qsv":
+        return ["-c:v", "h264_qsv", "-preset", "fast", "-global_quality", str(crf)]
+    if enc == "h264_amf":
+        return ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf)]
+    args = ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-threads", "0"]
+    if stillimage:
+        args.extend(["-tune", "stillimage"])
+    return args
 
 
 def _video_has_audio(input_path: str) -> bool:
@@ -172,7 +235,7 @@ def apply_anti_duplicate_filter(
 
     cmd.extend([
         *meta_args,
-        "-c:v", "libx264", "-preset", "ultrafast", "-threads", "0", "-crf", "22",
+        *get_h264_encoder_args(crf=22, preset="ultrafast"),
         "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
         output_path,
@@ -270,9 +333,8 @@ def compress_video(
         FFMPEG_EXE, "-y",
         "-i", input_path,
         "-vf", vf_filter,
-        "-c:v", "libx264",
-        "-preset", "faster",
-        "-crf", str(crf),
+        *get_h264_encoder_args(crf=crf, preset="faster"),
+        "-pix_fmt", "yuv420p",
         "-c:a", "aac",
         "-b:a", "96k",
         "-movflags", "+faststart",
