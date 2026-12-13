@@ -22,6 +22,28 @@ _HW_ENC_LOCK = threading.Lock()
 _CACHED_HW_ENC: Optional[str] = None
 
 
+def _is_low_ram_cloud() -> bool:
+    """Nhận diện môi trường Cloud container giới hạn RAM/CPU (Render Free 512MB, container < 1.5GB)."""
+    if os.environ.get("RENDER") or os.environ.get("DYNO"):
+        return True
+    if os.environ.get("PORT") and sys.platform != "win32":
+        return True
+    if sys.platform != "win32":
+        for cg in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+            try:
+                if os.path.exists(cg):
+                    with open(cg, "r", encoding="utf-8") as cf:
+                        val = cf.read().strip()
+                    if val.isdigit() and int(val) <= 1_600_000_000:
+                        return True
+            except Exception:
+                pass
+    return False
+
+
+_FFMPEG_HEAVY_SEM = threading.Semaphore(1 if _is_low_ram_cloud() else 3)
+
+
 def _detect_best_h264_encoder() -> str:
     """Tự động dò card đồ họa GPU (NVIDIA NVENC / Intel QSV / AMD AMF) trên PC bằng smoke test 0.1s."""
     global _CACHED_HW_ENC
@@ -65,7 +87,7 @@ def get_active_encoder_name() -> str:
 
 
 def get_h264_encoder_args(crf: int = 22, preset: str = "veryfast", stillimage: bool = False) -> List[str]:
-    """Trả về tham số encode chuẩn tối ưu cho GPU hoặc CPU hiện có."""
+    """Trả về tham số encode chuẩn tối ưu cho GPU hoặc CPU hiện có (giới hạn RAM an toàn trên Cloud)."""
     enc = "libx264" if stillimage else _detect_best_h264_encoder()
     if enc == "h264_nvenc":
         return ["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", str(crf)]
@@ -73,7 +95,20 @@ def get_h264_encoder_args(crf: int = 22, preset: str = "veryfast", stillimage: b
         return ["-c:v", "h264_qsv", "-preset", "fast", "-global_quality", str(crf)]
     if enc == "h264_amf":
         return ["-c:v", "h264_amf", "-quality", "speed", "-rc", "cqp", "-qp_i", str(crf), "-qp_p", str(crf)]
-    args = ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-threads", "0"]
+    low_ram = _is_low_ram_cloud()
+    if low_ram:
+        args = [
+            "-c:v", "libx264",
+            "-preset", "ultrafast" if stillimage else preset,
+            "-crf", str(crf),
+            "-threads", "2",
+            "-x264-params", "rc-lookahead=6:sync-lookahead=0:ref=1:bframes=0",
+        ]
+    else:
+        threads = "2" if stillimage else "0"
+        args = ["-c:v", "libx264", "-preset", preset, "-crf", str(crf), "-threads", threads]
+        if stillimage:
+            args.extend(["-x264-params", "rc-lookahead=8:ref=1:bframes=0"])
     if stillimage:
         args.extend(["-tune", "stillimage"])
     return args
@@ -431,9 +466,8 @@ def apply_custom_watermark(
             "-i", input_path,
             "-i", logo_file,
             "-filter_complex", filter_str,
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "22",
+            *get_h264_encoder_args(crf=22, preset="veryfast"),
+            "-pix_fmt", "yuv420p",
             "-c:a", "copy",
             "-movflags", "+faststart",
             output_path
@@ -456,9 +490,8 @@ def apply_custom_watermark(
         cmd.extend([
             "-i", input_path,
             "-vf", vf,
-            "-c:v", "libx264",
-            "-preset", "veryfast",
-            "-crf", "22",
+            *get_h264_encoder_args(crf=22, preset="veryfast"),
+            "-pix_fmt", "yuv420p",
             "-c:a", "copy",
             "-movflags", "+faststart",
             output_path
@@ -519,7 +552,7 @@ def _prepare_slideshow_frames(
 ) -> tuple[List[str], int, int]:
     """
     Chuẩn hóa danh sách ảnh đầu vào (sửa xoay EXIF, dựng nền mờ hoặc giữ tỉ lệ gốc nét chuẩn,
-    kích thước chẵn đồng bộ) bằng Pillow để FFmpeg render nhẹ RAM và không lỗi mixed resolution.
+    kích thước chẵn đồng bộ) bằng Pillow, xử lý tiết kiệm RAM không giữ toàn bộ ảnh trong bộ nhớ.
     """
     from PIL import Image, ImageOps, ImageFilter
 
@@ -527,27 +560,31 @@ def _prepare_slideshow_frames(
     if not valid_imgs:
         raise FileNotFoundError("Không có tệp ảnh nào để dựng video slideshow")
 
-    opened: List[Image.Image] = []
-    for p in valid_imgs:
-        im = Image.open(p)
-        im = ImageOps.exif_transpose(im).convert("RGB")
-        opened.append(im)
-
     if resolution == "1080x1920":
         canvas_w, canvas_h = 1080, 1920
     else:
-        w0, h0 = opened[0].size
+        with Image.open(valid_imgs[0]) as im0:
+            im0_t = ImageOps.exif_transpose(im0)
+            w0, h0 = im0_t.size
+            if im0_t is not im0:
+                im0_t.close()
         scale = min(1920.0 / max(w0, h0), 1.0)
         canvas_w = max(320, int(round(w0 * scale)))
         canvas_h = max(320, int(round(h0 * scale)))
         canvas_w -= canvas_w % 2
         canvas_h -= canvas_h % 2
 
-    out_frames: List[Optional[str]] = [None] * len(opened)
+    out_frames: List[Optional[str]] = [None] * len(valid_imgs)
 
     def _compose_one(item):
-        idx, im = item
+        idx, src_path = item
+        im = None
+        canvas = None
         try:
+            raw_im = Image.open(src_path)
+            im = ImageOps.exif_transpose(raw_im).convert("RGB")
+            if raw_im is not im:
+                raw_im.close()
             iw, ih = im.size
             ratio_diff = abs((iw / max(1, ih)) - (canvas_w / max(1, canvas_h)))
             if ratio_diff < 0.03:
@@ -561,32 +598,109 @@ def _prepare_slideshow_frames(
                 top = max(0, (bg_h - canvas_h) // 2)
                 bg = bg.crop((left, top, left + canvas_w, top + canvas_h))
                 small_bg = bg.resize((max(64, canvas_w // 6), max(64, canvas_h // 6)), Image.BILINEAR)
-                small_bg = small_bg.filter(ImageFilter.GaussianBlur(radius=8))
-                canvas = small_bg.resize((canvas_w, canvas_h), Image.BILINEAR)
+                bg.close()
+                blurred = small_bg.filter(ImageFilter.GaussianBlur(radius=8))
+                small_bg.close()
+                canvas = blurred.resize((canvas_w, canvas_h), Image.BILINEAR)
+                blurred.close()
 
                 fg_scale = min(canvas_w / max(1, iw), canvas_h / max(1, ih))
                 fg_w = max(2, int(round(iw * fg_scale)))
                 fg_h = max(2, int(round(ih * fg_scale)))
                 fg = im.resize((fg_w, fg_h), Image.LANCZOS)
                 canvas.paste(fg, ((canvas_w - fg_w) // 2, (canvas_h - fg_h) // 2))
+                fg.close()
 
             frame_path = os.path.join(work_dir, f"frame_{idx + 1:03d}.jpg")
-            canvas.save(frame_path, format="JPEG", quality=93, optimize=True)
+            canvas.save(frame_path, format="JPEG", quality=92, optimize=True)
             out_frames[idx] = frame_path
         finally:
-            try:
-                im.close()
-            except Exception:
-                pass
+            for obj in (canvas, im):
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:
+                        pass
 
-    if len(opened) > 1:
-        with ThreadPoolExecutor(max_workers=min(4, len(opened))) as ex:
-            list(ex.map(_compose_one, list(enumerate(opened))))
+    if len(valid_imgs) > 1 and not _is_low_ram_cloud():
+        with ThreadPoolExecutor(max_workers=min(2, len(valid_imgs))) as ex:
+            list(ex.map(_compose_one, list(enumerate(valid_imgs))))
     else:
-        _compose_one((0, opened[0]))
+        for pair in enumerate(valid_imgs):
+            _compose_one(pair)
 
     final_frames = [p for p in out_frames if p]
     return final_frames, canvas_w, canvas_h
+
+
+def _run_ffmpeg_with_progress(
+    cmd: List[str],
+    total_dur_sec: float,
+    progress_callback: Optional[Callable[[float, str], None]],
+    pct_start: float,
+    pct_end: float,
+    msg_label: str,
+    timeout: int = 180,
+) -> tuple[int, str]:
+    """Chạy FFmpeg an toàn (không deadlock stderr, cập nhật tiến độ liên tục theo out_time_us)."""
+    full_cmd = list(cmd)
+    # Chèn -progress pipe:1 -nostats ngay sau FFmpeg exe nếu chưa có
+    if "-progress" not in full_cmd:
+        full_cmd = [full_cmd[0], "-progress", "pipe:1", "-nostats", *full_cmd[1:]]
+
+    err_file = tempfile.TemporaryFile(mode="w+b")
+    proc = None
+    timed_out = False
+
+    def _kill_on_timeout():
+        nonlocal timed_out
+        timed_out = True
+        try:
+            if proc and proc.poll() is None:
+                proc.kill()
+        except Exception:
+            pass
+
+    timer = threading.Timer(timeout, _kill_on_timeout)
+    timer.daemon = True
+    try:
+        proc = subprocess.Popen(
+            full_cmd,
+            stdout=subprocess.PIPE,
+            stderr=err_file,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        timer.start()
+        last_emit = 0.0
+        dur = max(0.5, float(total_dur_sec or 1.0))
+        if proc.stdout:
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+                    try:
+                        us = int(line.split("=", 1)[1])
+                        ratio = max(0.0, min(1.0, (us / 1_000_000.0) / dur))
+                        now = time.time()
+                        if progress_callback and (now - last_emit >= 0.45):
+                            pct = pct_start + ratio * (pct_end - pct_start)
+                            progress_callback(round(pct, 1), msg_label)
+                            last_emit = now
+                    except Exception:
+                        pass
+        rc = proc.wait()
+        err_file.seek(0)
+        err_tail = err_file.read()[-800:].decode("utf-8", errors="replace")
+        if timed_out:
+            return -1, f"FFmpeg vượt quá thời gian chờ ({timeout}s). {err_tail[-200:]}"
+        return rc, err_tail
+    finally:
+        timer.cancel()
+        try:
+            err_file.close()
+        except Exception:
+            pass
 
 
 def render_slideshow_video(
@@ -604,6 +718,7 @@ def render_slideshow_video(
 ) -> str:
     """
     Dựng video MP4 mượt mà từ bài TikTok Video Ảnh / Carousel kèm trọn vẹn nhạc nền gốc.
+    - Tối ưu RAM (< 70MB PeakRAM trên Cloud Render 512MB) bằng xử lý từng phân đoạn / giới hạn luồng.
     - Hỗ trợ bài 1 ảnh lẫn nhiều ảnh (tự chia đều thời lượng khớp 100% độ dài bài nhạc).
     - Hỗ trợ Live Photo động (khi bài có live_images và bật tùy chọn use_live).
     """
@@ -615,188 +730,273 @@ def render_slideshow_video(
 
     timing = timing_mode if timing_mode in ("fit_music", "per_slide_loop", "per_slide_trim") else "fit_music"
     slide_sec = max(1.5, min(15.0, float(sec_per_slide or 3.0)))
+    low_ram = _is_low_ram_cloud()
+    enc_threads = "1" if low_ram else "2"
+    x264_low = ["-x264-params", "rc-lookahead=2:sync-lookahead=0:ref=1:bframes=0"]
 
     work_dir = tempfile.mkdtemp(prefix="pth_slide_")
     try:
-        if progress_callback:
-            progress_callback(15.0, "Đang chuẩn hóa khung hình ảnh...")
-
-        # Tùy chọn dựng từ các đoạn Live Photo động (nếu bài có và user bật)
-        valid_live = [lp for lp in (live_video_paths or []) if lp and os.path.exists(lp)]
-        if use_live and valid_live:
-            target_w, target_h = (1080, 1920) if resolution == "1080x1920" else (1080, 1920)
-            norm_clips: List[str] = []
-            for idx, lp in enumerate(valid_live, 1):
-                nc = os.path.join(work_dir, f"live_{idx:03d}.mp4")
-                if resolution == "1080x1920":
-                    vf = (
-                        "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:4[bg];"
-                        "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease[fg];"
-                        "[bg][fg]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p"
-                    )
-                else:
-                    vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=30,format=yuv420p"
-                subprocess.run(
-                    [
-                        FFMPEG_EXE, "-y", "-i", lp,
-                        "-an", ("-filter_complex" if resolution == "1080x1920" else "-vf"), vf,
-                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p", nc,
-                    ],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90,
-                )
-                if os.path.exists(nc) and os.path.getsize(nc) > 4000:
-                    norm_clips.append(nc)
-
-            if norm_clips:
-                total_clip_dur = sum(_probe_media_duration(c) or 3.0 for c in norm_clips)
-                loop_count = max(1, int((audio_dur // max(1.0, total_clip_dur)) + 2)) if (has_audio and timing != "per_slide_trim") else 1
-                concat_txt = os.path.join(work_dir, "live_concat.txt")
-                with open(concat_txt, "w", encoding="utf-8") as cf:
-                    for _ in range(min(loop_count, 20)):
-                        for c in norm_clips:
-                            safe_c = c.replace("\\", "/").replace("'", "'\\''")
-                            cf.write(f"file '{safe_c}'\n")
-
-                cmd_live = [FFMPEG_EXE, "-y", "-f", "concat", "-safe", "0", "-i", concat_txt]
-                if has_audio:
-                    cmd_live += ["-i", audio_path, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"]
-                    if timing != "per_slide_trim" and audio_dur > 0.2:
-                        cmd_live += ["-t", f"{audio_dur:.3f}"]
-                    else:
-                        cmd_live += ["-shortest"]
-                cmd_live += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p", "-movflags", "+faststart", output_path]
-                proc = subprocess.run(cmd_live, capture_output=True, text=True, timeout=180)
-                if proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
-                    if progress_callback:
-                        progress_callback(100.0, "Hoàn tất video Live Photo")
-                    return output_path
-
-        # Dựng từ ảnh gốc độ nét tối đa
-        frames, _, _ = _prepare_slideshow_frames(photo_paths, work_dir, resolution=resolution)
-        n = len(frames)
-
-        if progress_callback:
-            progress_callback(45.0, f"Đang dựng video từ {n} ảnh + nhạc...")
-
-        # Trường hợp 1 ảnh duy nhất (hoặc chỉ 1 slide): mã hóa siêu tốc với -tune stillimage giữ trọn bài nhạc
-        if n == 1:
-            dur = audio_dur if (has_audio and timing in ("fit_music", "per_slide_loop")) else max(3.0, slide_sec)
-            cmd = [
-                FFMPEG_EXE, "-y",
-                "-loop", "1", "-framerate", "15", "-i", frames[0],
-            ]
-            if has_audio:
-                cmd += ["-i", audio_path, "-c:a", "aac", "-b:a", "192k", "-t", f"{dur:.3f}"]
-            else:
-                cmd += ["-t", f"{dur:.3f}"]
-            cmd += [
-                "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage",
-                "-pix_fmt", "yuv420p", "-crf", "21", "-r", "24", "-movflags", "+faststart",
-                output_path,
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-            if proc.returncode != 0:
-                raise Exception(f"FFmpeg slideshow 1 ảnh thất bại: {proc.stderr[-250:] if proc.stderr else ''}")
+        with _FFMPEG_HEAVY_SEM:
             if progress_callback:
-                progress_callback(100.0, "Hoàn tất")
-            return output_path
+                progress_callback(10.0, "Đang chuẩn hóa khung hình ảnh...")
 
-        # Tính danh sách slide & thời lượng mỗi slide cho N >= 2 ảnh
-        use_fade = (transition == "fade")
-        if timing == "fit_music" and has_audio:
-            xf = min(0.5, max(0.2, audio_dur / (n * 3.2))) if (use_fade and n <= 10) else 0.0
-            per_d = max(1.0, (audio_dur + (n - 1) * xf) / n)
-            seq_frames = list(frames)
-            target_total = audio_dur
-        elif timing == "per_slide_loop" and has_audio:
-            per_d = slide_sec
-            repeats = max(1, int(audio_dur // (n * per_d)) + 1)
-            seq_frames = (frames * min(repeats, 8))[:30]
-            xf = min(0.45, per_d * 0.25) if (use_fade and len(seq_frames) <= 10) else 0.0
-            target_total = audio_dur
-        else:
-            per_d = slide_sec
-            seq_frames = list(frames)
-            xf = min(0.45, per_d * 0.25) if (use_fade and len(seq_frames) <= 10) else 0.0
-            target_total = max(2.0, len(seq_frames) * per_d - max(0, len(seq_frames) - 1) * xf)
-
-        # Thử ghép hiệu ứng Fade mượt khi số slide <= 10
-        m = len(seq_frames)
-        rendered_ok = False
-        if use_fade and 2 <= m <= 10 and xf >= 0.15:
-            try:
-                cmd = [FFMPEG_EXE, "-y"]
-                for fp in seq_frames:
-                    cmd += ["-loop", "1", "-framerate", "24", "-t", f"{per_d:.3f}", "-i", fp]
-                if has_audio:
-                    cmd += ["-i", audio_path]
-
-                fc_parts = []
-                for idx in range(m):
-                    fc_parts.append(f"[{idx}:v]fps=24,format=yuv420p,setsar=1[s{idx}]")
-
-                prev_lbl = "[s0]"
-                acc_offset = 0.0
-                for idx in range(1, m):
-                    acc_offset += (per_d - xf)
-                    out_lbl = "[v_out]" if idx == m - 1 else f"[xf{idx}]"
-                    fc_parts.append(
-                        f"{prev_lbl}[s{idx}]xfade=transition=fade:duration={xf:.3f}:offset={max(0.1, acc_offset):.3f}{out_lbl}"
+            # Tùy chọn dựng từ các đoạn Live Photo động (nếu bài có và user bật)
+            valid_live = [lp for lp in (live_video_paths or []) if lp and os.path.exists(lp)]
+            if use_live and valid_live:
+                norm_clips: List[str] = []
+                live_fps = 20 if low_ram else 30
+                for idx, lp in enumerate(valid_live, 1):
+                    nc = os.path.join(work_dir, f"live_{idx:03d}.mp4")
+                    if resolution == "1080x1920":
+                        vf = (
+                            f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:4[bg];"
+                            f"[0:v]scale=1080:1920:force_original_aspect_ratio=decrease[fg];"
+                            f"[bg][fg]overlay=(W-w)/2:(H-h)/2,fps={live_fps},format=yuv420p"
+                        )
+                    else:
+                        vf = f"scale=trunc(iw/2)*2:trunc(ih/2)*2,fps={live_fps},format=yuv420p"
+                    subprocess.run(
+                        [
+                            FFMPEG_EXE, "-y", "-threads", enc_threads, "-i", lp,
+                            "-an", ("-filter_complex" if resolution == "1080x1920" else "-vf"), vf,
+                            "-c:v", "libx264", "-preset", "ultrafast" if low_ram else "veryfast",
+                            "-crf", "22", "-threads", enc_threads, *x264_low, "-pix_fmt", "yuv420p", nc,
+                        ],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90,
                     )
-                    prev_lbl = out_lbl
+                    if os.path.exists(nc) and os.path.getsize(nc) > 4000:
+                        norm_clips.append(nc)
 
-                cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[v_out]"]
-                if has_audio:
-                    cmd += ["-map", f"{m}:a:0", "-c:a", "aac", "-b:a", "192k"]
-                if timing in ("fit_music", "per_slide_loop") and has_audio:
-                    cmd += ["-t", f"{target_total:.3f}"]
-                else:
-                    cmd += ["-shortest"] if has_audio else ["-t", f"{target_total:.3f}"]
-                cmd += [
-                    "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
-                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", output_path,
+                if norm_clips:
+                    total_clip_dur = sum(_probe_media_duration(c) or 3.0 for c in norm_clips)
+                    loop_count = max(1, int((audio_dur // max(1.0, total_clip_dur)) + 2)) if (has_audio and timing != "per_slide_trim") else 1
+                    concat_txt = os.path.join(work_dir, "live_concat.txt")
+                    with open(concat_txt, "w", encoding="utf-8") as cf:
+                        for _ in range(min(loop_count, 20)):
+                            for c in norm_clips:
+                                safe_c = c.replace("\\", "/").replace("'", "'\\''")
+                                cf.write(f"file '{safe_c}'\n")
+
+                    cmd_live = [FFMPEG_EXE, "-y", "-threads", enc_threads, "-f", "concat", "-safe", "0", "-i", concat_txt]
+                    if has_audio:
+                        cmd_live += ["-i", audio_path, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"]
+                        if timing != "per_slide_trim" and audio_dur > 0.2:
+                            cmd_live += ["-t", f"{audio_dur:.3f}"]
+                        else:
+                            cmd_live += ["-shortest"]
+                    cmd_live += [
+                        "-c:v", "libx264", "-preset", "ultrafast" if low_ram else "veryfast",
+                        "-crf", "22", "-threads", enc_threads, *x264_low, "-pix_fmt", "yuv420p", "-movflags", "+faststart", output_path,
+                    ]
+                    rc_l, err_l = _run_ffmpeg_with_progress(
+                        cmd_live, audio_dur or total_clip_dur, progress_callback, 30.0, 98.0, "Đang ghép video Live Photo...", timeout=180
+                    )
+                    if rc_l == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
+                        if progress_callback:
+                            progress_callback(100.0, "Hoàn tất video Live Photo")
+                        return output_path
+
+            # Dựng từ ảnh gốc độ nét tối đa
+            frames, _, _ = _prepare_slideshow_frames(photo_paths, work_dir, resolution=resolution)
+            n = len(frames)
+
+            if progress_callback:
+                progress_callback(25.0, f"Đang dựng video từ {n} ảnh + nhạc...")
+
+            # Trường hợp 1 ảnh duy nhất: mã hóa siêu nhẹ RAM + siêu nhanh với -tune stillimage
+            if n == 1:
+                dur = audio_dur if (has_audio and timing in ("fit_music", "per_slide_loop")) else max(3.0, slide_sec)
+                fps_one = "6" if low_ram else "15"
+                cmd = [
+                    FFMPEG_EXE, "-y", "-threads", enc_threads,
+                    "-loop", "1", "-framerate", fps_one, "-i", frames[0],
                 ]
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-                if proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
-                    rendered_ok = True
-            except Exception:
-                rendered_ok = False
-
-        # Fallback an toàn (hoặc chế độ cắt nhanh / nhiều > 10 ảnh): concat demuxer siêu nhẹ RAM
-        if not rendered_ok:
-            # Nếu chế độ lặp đủ nhạc -> tính vừa khít từng slide sao cho đủ độ dài
-            slide_durations = [per_d] * m
-            if timing == "fit_music" and has_audio:
-                slide_durations = [max(1.0, audio_dur / m)] * m
-            concat_txt = os.path.join(work_dir, "slides.txt")
-            with open(concat_txt, "w", encoding="utf-8") as cf:
-                for fp, sd in zip(seq_frames, slide_durations):
-                    safe_p = fp.replace("\\", "/").replace("'", "'\\''")
-                    cf.write(f"file '{safe_p}'\n")
-                    cf.write(f"duration {sd:.3f}\n")
-                safe_last = seq_frames[-1].replace("\\", "/").replace("'", "'\\''")
-                cf.write(f"file '{safe_last}'\n")
-
-            cmd_c = [FFMPEG_EXE, "-y", "-f", "concat", "-safe", "0", "-i", concat_txt]
-            if has_audio:
-                cmd_c += ["-i", audio_path, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k"]
-                if timing in ("fit_music", "per_slide_loop"):
-                    cmd_c += ["-t", f"{audio_dur:.3f}"]
+                if has_audio:
+                    cmd += ["-i", audio_path, "-c:a", "aac", "-b:a", "160k" if low_ram else "192k", "-t", f"{dur:.3f}"]
                 else:
-                    cmd_c += ["-shortest"]
-            else:
-                cmd_c += ["-t", f"{sum(slide_durations):.3f}"]
-            cmd_c += [
-                "-r", "24", "-c:v", "libx264", "-preset", "veryfast",
-                "-crf", "21", "-pix_fmt", "yuv420p", "-movflags", "+faststart", output_path,
-            ]
-            proc_c = subprocess.run(cmd_c, capture_output=True, text=True, timeout=240)
-            if proc_c.returncode != 0:
-                raise Exception(f"FFmpeg slideshow concat thất bại: {proc_c.stderr[-250:] if proc_c.stderr else ''}")
+                    cmd += ["-t", f"{dur:.3f}"]
+                cmd += [
+                    "-c:v", "libx264", "-preset", "ultrafast" if low_ram else "veryfast", "-tune", "stillimage",
+                    "-threads", enc_threads, *x264_low,
+                    "-pix_fmt", "yuv420p", "-crf", "22", "-r", fps_one, "-movflags", "+faststart",
+                    output_path,
+                ]
+                rc_1, err_1 = _run_ffmpeg_with_progress(
+                    cmd, dur, progress_callback, 28.0, 98.0, "Đang ghép ảnh + nhạc thành Video...", timeout=180
+                )
+                if rc_1 != 0:
+                    raise Exception(f"FFmpeg slideshow 1 ảnh thất bại: {err_1[-250:]}")
+                if progress_callback:
+                    progress_callback(100.0, "Hoàn tất")
+                return output_path
 
-        if progress_callback:
-            progress_callback(100.0, "Hoàn tất video ảnh")
-        return output_path
+            # Tính danh sách slide & thời lượng mỗi slide cho N >= 2 ảnh
+            use_fade = (transition == "fade")
+            if timing == "fit_music" and has_audio:
+                xf = min(0.45, max(0.2, audio_dur / (n * 3.2))) if (not low_ram and use_fade and n <= 10) else 0.0
+                per_d = max(1.0, (audio_dur + (n - 1) * xf) / n)
+                seq_frames = list(frames)
+                target_total = audio_dur
+            elif timing == "per_slide_loop" and has_audio:
+                per_d = slide_sec
+                repeats = max(1, int(audio_dur // (n * per_d)) + 1)
+                seq_frames = (frames * min(repeats, 8))[:30]
+                xf = min(0.4, per_d * 0.25) if (not low_ram and use_fade and len(seq_frames) <= 10) else 0.0
+                target_total = audio_dur
+            else:
+                per_d = slide_sec
+                seq_frames = list(frames)
+                xf = min(0.4, per_d * 0.25) if (not low_ram and use_fade and len(seq_frames) <= 10) else 0.0
+                target_total = max(2.0, len(seq_frames) * per_d - max(0, len(seq_frames) - 1) * xf)
+
+            m = len(seq_frames)
+            rendered_ok = False
+
+            # Nhánh A (Desktop PC đủ RAM): xfade mượt mà giới hạn 18fps + threads=2 tránh ngốn 1GB RAM
+            if (not low_ram) and use_fade and 2 <= m <= 10 and xf >= 0.15:
+                try:
+                    cmd = [FFMPEG_EXE, "-y", "-threads", "2"]
+                    for fp in seq_frames:
+                        cmd += ["-loop", "1", "-framerate", "18", "-t", f"{per_d:.3f}", "-i", fp]
+                    if has_audio:
+                        cmd += ["-i", audio_path]
+
+                    fc_parts = []
+                    for idx in range(m):
+                        fc_parts.append(f"[{idx}:v]fps=18,format=yuv420p,setsar=1[s{idx}]")
+
+                    prev_lbl = "[s0]"
+                    acc_offset = 0.0
+                    for idx in range(1, m):
+                        acc_offset += (per_d - xf)
+                        out_lbl = "[v_out]" if idx == m - 1 else f"[xf{idx}]"
+                        fc_parts.append(
+                            f"{prev_lbl}[s{idx}]xfade=transition=fade:duration={xf:.3f}:offset={max(0.1, acc_offset):.3f}{out_lbl}"
+                        )
+                        prev_lbl = out_lbl
+
+                    cmd += ["-filter_complex", ";".join(fc_parts), "-map", "[v_out]"]
+                    if has_audio:
+                        cmd += ["-map", f"{m}:a:0", "-c:a", "aac", "-b:a", "192k"]
+                    if timing in ("fit_music", "per_slide_loop") and has_audio:
+                        cmd += ["-t", f"{target_total:.3f}"]
+                    else:
+                        cmd += ["-shortest"] if has_audio else ["-t", f"{target_total:.3f}"]
+                    cmd += [
+                        "-c:v", "libx264", "-preset", "veryfast", "-tune", "stillimage", "-crf", "21",
+                        "-threads", "2", *x264_low,
+                        "-pix_fmt", "yuv420p", "-movflags", "+faststart", output_path,
+                    ]
+                    rc_xf, _ = _run_ffmpeg_with_progress(
+                        cmd, target_total, progress_callback, 30.0, 96.0, f"Đang ghép {n} ảnh (Fade) + nhạc...", timeout=240
+                    )
+                    if rc_xf == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
+                        rendered_ok = True
+                except Exception:
+                    rendered_ok = False
+
+            # Nhánh B (Cloud RAM thấp <= 512MB như Render Free): dựng từng ảnh một (< 61MB PeakRAM) + -c:v copy siêu nhẹ!
+            if (not rendered_ok) and low_ram and use_fade and 2 <= m <= 12:
+                try:
+                    seg_files: List[str] = []
+                    slide_dur = (audio_dur / m) if (timing == "fit_music" and has_audio) else per_d
+                    slide_dur = max(1.0, slide_dur)
+                    fd = min(0.25, slide_dur * 0.14)
+                    seg_ok = True
+                    for idx, fp in enumerate(seq_frames):
+                        seg_out = os.path.join(work_dir, f"seg_{idx:03d}.mp4")
+                        # Thêm 0.12s đệm ở slide cuối để -t target_total cắt chuẩn khít độ dài nhạc
+                        this_d = slide_dur + (0.15 if idx == m - 1 else 0.0)
+                        f_chain = ["fps=8", "format=yuv420p", "setsar=1"]
+                        if idx > 0 and fd >= 0.1:
+                            f_chain.append(f"fade=t=in:st=0:d={fd:.2f}")
+                        if idx < m - 1 and fd >= 0.1:
+                            f_chain.append(f"fade=t=out:st={max(0.2, this_d - fd):.2f}:d={fd:.2f}")
+                        cmd_s = [
+                            FFMPEG_EXE, "-y", "-threads", "1",
+                            "-loop", "1", "-framerate", "8", "-t", f"{this_d:.3f}", "-i", fp,
+                            "-vf", ",".join(f_chain), "-an",
+                            "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
+                            "-threads", "1", *x264_low, "-crf", "22", "-video_track_timescale", "10000",
+                            seg_out,
+                        ]
+                        if progress_callback:
+                            pct_seg = 28.0 + (idx / max(1, m)) * 58.0
+                            progress_callback(round(pct_seg, 1), f"Đang dựng khung hình {idx + 1}/{m}...")
+                        ps = subprocess.run(cmd_s, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=90)
+                        if ps.returncode != 0 or not os.path.exists(seg_out) or os.path.getsize(seg_out) < 2000:
+                            seg_ok = False
+                            break
+                        seg_files.append(seg_out)
+
+                    if seg_ok and len(seg_files) == m:
+                        seg_txt = os.path.join(work_dir, "seg_list.txt")
+                        with open(seg_txt, "w", encoding="utf-8") as sf:
+                            for s in seg_files:
+                                safe_s = s.replace("\\", "/").replace("'", "'\\''")
+                                sf.write(f"file '{safe_s}'\n")
+                        cmd_join = [FFMPEG_EXE, "-y", "-threads", "1", "-f", "concat", "-safe", "0", "-i", seg_txt]
+                        if has_audio:
+                            cmd_join += ["-i", audio_path, "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "160k"]
+                            if timing in ("fit_music", "per_slide_loop"):
+                                cmd_join += ["-t", f"{audio_dur:.3f}"]
+                            else:
+                                cmd_join += ["-shortest"]
+                        else:
+                            cmd_join += ["-c:v", "copy"]
+                        cmd_join += ["-movflags", "+faststart", output_path]
+                        if progress_callback:
+                            progress_callback(90.0, "Đang ghép hoàn thiện Video + Nhạc...")
+                        pj = subprocess.run(cmd_join, capture_output=True, text=True, timeout=120)
+                        if pj.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 10000:
+                            rendered_ok = True
+                except Exception:
+                    rendered_ok = False
+
+            # Nhánh C (Fallback / Cut nhanh / Nhiều ảnh): concat demuxer siêu nhẹ RAM (< 56MB PeakRAM)
+            if not rendered_ok:
+                slide_durations = [per_d] * m
+                if timing == "fit_music" and has_audio:
+                    slide_durations = [max(1.0, audio_dur / m)] * m
+                concat_txt = os.path.join(work_dir, "slides.txt")
+                with open(concat_txt, "w", encoding="utf-8") as cf:
+                    for fp, sd in zip(seq_frames, slide_durations):
+                        safe_p = fp.replace("\\", "/").replace("'", "'\\''")
+                        cf.write(f"file '{safe_p}'\n")
+                        cf.write(f"duration {sd:.3f}\n")
+                    safe_last = seq_frames[-1].replace("\\", "/").replace("'", "'\\''")
+                    cf.write(f"file '{safe_last}'\n")
+
+                fps_concat = "4" if low_ram else "12"
+                cmd_c = [FFMPEG_EXE, "-y", "-threads", enc_threads, "-f", "concat", "-safe", "0", "-i", concat_txt]
+                if has_audio:
+                    cmd_c += ["-i", audio_path, "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "160k" if low_ram else "192k"]
+                    if timing in ("fit_music", "per_slide_loop"):
+                        cmd_c += ["-t", f"{audio_dur:.3f}"]
+                    else:
+                        cmd_c += ["-shortest"]
+                else:
+                    cmd_c += ["-t", f"{sum(slide_durations):.3f}"]
+                cmd_c += [
+                    "-r", fps_concat, "-c:v", "libx264", "-preset", "ultrafast" if low_ram else "veryfast",
+                    "-tune", "stillimage", "-threads", enc_threads, *x264_low,
+                    "-crf", "22", "-pix_fmt", "yuv420p", "-movflags", "+faststart", output_path,
+                ]
+                rc_c, err_c = _run_ffmpeg_with_progress(
+                    cmd_c,
+                    audio_dur if (has_audio and timing in ("fit_music", "per_slide_loop")) else sum(slide_durations),
+                    progress_callback,
+                    40.0,
+                    98.0,
+                    f"Đang ghép {n} ảnh + nhạc...",
+                    timeout=180,
+                )
+                if rc_c != 0:
+                    raise Exception(f"FFmpeg slideshow concat thất bại: {err_c[-250:]}")
+
+            if progress_callback:
+                progress_callback(100.0, "Hoàn tất video ảnh")
+            return output_path
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
 

@@ -63,6 +63,8 @@ function initWebSocket() {
 
     ws.onopen = () => {
         console.log('[WebSocket] Đã kết nối với phiên riêng tư:', sid);
+        loadTasks();
+        loadStats();
     };
 
     ws.onmessage = (event) => {
@@ -234,6 +236,12 @@ async function loadStats() {
         document.getElementById('statPending').textContent = stats.pending || 0;
         document.getElementById('statSize').textContent = formatBytes(stats.total_size || 0);
         document.getElementById('taskCountBadge').textContent = stats.total || 0;
+
+        // Tự động đồng bộ lại danh sách nếu có tác vụ đang chạy hoặc tổng số lệch DB (tránh treo UI ảo)
+        const hasActiveLocal = tasksCache.some(t => ['PENDING', 'DOWNLOADING', 'PROCESSING'].includes(t.status));
+        if (hasActiveLocal || Number(stats.pending || 0) > 0 || Number(stats.total || 0) !== tasksCache.length) {
+            await loadTasks();
+        }
     } catch (err) {
         console.error('Lỗi nạp thống kê:', err);
     }

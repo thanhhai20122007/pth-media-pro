@@ -111,6 +111,17 @@ def init_db():
         except Exception:
             pass
 
+        # Khôi phục các tác vụ bị treo giữa chừng do server khởi động lại đột ngột
+        try:
+            conn.execute(
+                "UPDATE tasks SET status = 'FAILED', speed = '', error_log = 'Tác vụ bị gián đoạn do máy chủ khởi động lại, nhấn Thử lại để chạy tiếp' WHERE status IN ('DOWNLOADING', 'PROCESSING') AND retry_count >= 3"
+            )
+            conn.execute(
+                "UPDATE tasks SET status = 'PENDING', progress = 0.0, speed = 'Chờ chạy lại', retry_count = retry_count + 1 WHERE status IN ('DOWNLOADING', 'PROCESSING') AND retry_count < 3"
+            )
+        except Exception:
+            pass
+
 
 def add_task(url: str, format_type: str = "video", title: str = None, session_id: str = "default", quality: str = "1080p") -> Optional[int]:
     """Thêm một link vào danh sách chờ tải với phiên người dùng độc lập và chất lượng video (tương thích 100% mọi SQLite)"""

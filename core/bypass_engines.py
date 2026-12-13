@@ -1745,8 +1745,14 @@ def download_tiktok_smart(
                 "file_size": os.path.getsize(mp3_path), "platform": "tiktok",
             }
 
-        # Render video MP4 slideshow có trọn vẹn nhạc nền
+        # Render video MP4 slideshow có trọn vẹn nhạc nền (cập nhật tiến độ liên tục 72% -> 98%)
         out_mp4 = os.path.join(VIDEOS_DIR, f"slideshow_{task_id}.mp4")
+
+        def _slide_pcb(sub_pct: float, sub_msg: str):
+            if progress_callback:
+                mapped = 72.0 + (max(0.0, min(100.0, float(sub_pct or 0.0))) / 100.0) * 26.0
+                progress_callback(round(mapped, 1), sub_msg)
+
         if progress_callback:
             progress_callback(72.0, f"Đang ghép {len(photo_files)} ảnh + nhạc thành Video...")
         render_slideshow_video(
@@ -1760,6 +1766,7 @@ def download_tiktok_smart(
             include_music=(sl_inc_music and has_music),
             live_video_paths=live_files,
             use_live=(sl_use_live and bool(live_files)),
+            progress_callback=_slide_pcb,
         )
         if not verify_media_file(out_mp4, require_video=True):
             _cleanup_paths(out_mp4)
