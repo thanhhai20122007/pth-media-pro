@@ -691,11 +691,15 @@ def _edge_tts_save_sync(text: str, voice: str, out_path: str, rate: str = "+0%")
 
     async def _run():
         comm = edge_tts.Communicate(text=text, voice=voice, rate=rate)
-        await comm.save(out_path)
+        await asyncio.wait_for(comm.save(out_path), timeout=16.0)
 
-    # Luôn chạy trong luồng phụ có event loop riêng để tránh đụng FastAPI loop
-    with ThreadPoolExecutor(max_workers=1) as ex:
-        ex.submit(lambda: asyncio.run(_run())).result(timeout=45)
+    # Luôn chạy trong luồng phụ có event loop riêng và thoát an toàn không treo shutdown
+    ex = ThreadPoolExecutor(max_workers=1)
+    try:
+        fut = ex.submit(lambda: asyncio.run(_run()))
+        fut.result(timeout=20)
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
 
 
 def _gemini_tts_save(text: str, voice_name: str, out_mp3_path: str) -> None:
@@ -970,7 +974,7 @@ def apply_ai_voiceover_dubbing(
         cmd_merge.extend([
             "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart", output_path
         ])
-        p = subprocess.run(cmd_merge, capture_output=True, text=True)
+        p = subprocess.run(cmd_merge, capture_output=True, text=True, timeout=180)
         if p.returncode != 0:
             err = p.stderr[-250:] if p.stderr else "Lỗi khi phối âm thanh"
             raise Exception(f"Lỗi lồng tiếng: {err}")

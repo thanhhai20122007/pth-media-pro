@@ -3,6 +3,21 @@ let tasksCache = [];
 let ws = null;
 let currentPreviewPath = '';
 let currentPreviewTaskId = null;
+let _lastWsActivity = Date.now();
+let _loadingTasks = false;
+let _loadingStats = false;
+let _checkingSmartMode = false;
+let _lastSmartBannerKey = '';
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+        clearTimeout(timer);
+    }
+}
 
 // ==================== QUẢN LÝ PHIÊN THIẾT BỊ / NGƯỜI DÙNG (SESSION ISOLATION) ====================
 function getSessionId() {
@@ -42,15 +57,15 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Tự động làm mới định kỳ mỗi 5s
+    // Tự động đồng bộ thống kê mỗi 5s (tạm dừng khi tab ẩn để tiết kiệm CPU/pin)
     setInterval(() => {
-        loadStats();
+        if (!document.hidden) loadStats();
     }, 5000);
 
-    // Đồng bộ kiểm tra trạng thái Node máy tính mỗi 10s
+    // Kiểm tra trạng thái Node máy tính mỗi 30s (chỉ render lại khi có thay đổi)
     setInterval(() => {
-        checkSmartModeStatus();
-    }, 10000);
+        if (!document.hidden) checkSmartModeStatus();
+    }, 30000);
 });
 
 // ==================== WEBSOCKET ====================
@@ -111,17 +126,35 @@ function handleWsMessage(payload) {
             loadStats();
             break;
 
+        case 'task_start':
+            _lastWsActivity = Date.now();
+            if (data && data.id) {
+                updateTaskProgressInDom(data.id, data.progress || 2, 'Khởi động...', data.status || 'DOWNLOADING');
+            }
+            break;
+
         case 'task_progress':
-            updateTaskProgressInDom(data.id, data.progress, data.speed, data.status);
+            _lastWsActivity = Date.now();
+            if (data && data.id) {
+                const cached = tasksCache.find(t => t.id === data.id);
+                if (cached) {
+                    cached.progress = data.progress;
+                    if (data.speed) cached.speed = data.speed;
+                    if (data.status) cached.status = data.status;
+                }
+                updateTaskProgressInDom(data.id, data.progress, data.speed, data.status);
+            }
             break;
 
         case 'task_done':
+            _lastWsActivity = Date.now();
             showToast(`✅ Đã tải xong video!`, 'success');
             loadTasks();
             loadStats();
             break;
 
         case 'task_error':
+            _lastWsActivity = Date.now();
             showToast(`❌ Lỗi ID #${data.id}: ${data.error}`, 'error');
             loadTasks();
             loadStats();
@@ -171,10 +204,11 @@ function handleServerVersion(data) {
     }
 }
 
-// Tự động kiểm tra bản cập nhật định kỳ mỗi 45 giây
+// Tự động kiểm tra bản cập nhật định kỳ mỗi 45 giây (bỏ qua khi tab ẩn)
 setInterval(async () => {
+    if (document.hidden) return;
     try {
-        const res = await fetch('/api/version');
+        const res = await fetchWithTimeout('/api/version', {}, 8000);
         if (res.ok) {
             const data = await res.json();
             handleServerVersion(data);
@@ -185,10 +219,11 @@ setInterval(async () => {
 // Khi người dùng mở lại tab hoặc quay lại màn hình điện thoại
 document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
-        fetch('/api/version')
+        fetchWithTimeout('/api/version', {}, 8000)
             .then(res => res.json())
             .then(handleServerVersion)
             .catch(() => {});
+        loadStats();
     }
 });
 
@@ -199,15 +234,15 @@ function updateTaskProgressInDom(taskId, progress, speed, status) {
     const spd = document.getElementById(`spd-${taskId}`);
     const badge = document.getElementById(`badge-${taskId}`);
 
-    if (bar) bar.style.width = `${progress}%`;
-    if (pct) pct.textContent = `${progress}%`;
+    if (bar && progress !== undefined && progress !== null) bar.style.width = `${progress}%`;
+    if (pct && progress !== undefined && progress !== null) pct.textContent = `${progress}%`;
     if (spd && speed) spd.textContent = speed;
     if (badge && status) {
         if (status === 'PROCESSING') {
-            badge.className = 'px-2 py-0.5 rounded text-[11px] font-bold bg-purple-500/20 text-purple-400 border border-purple-500/30';
+            badge.className = 'px-2 py-0.5 rounded text-[11px] font-bold bg-purple-500/20 text-purple-400 border border-purple-500/30 animate-pulse';
             badge.textContent = 'ĐANG RENDER';
         } else if (status === 'DOWNLOADING') {
-            badge.className = 'px-2 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30';
+            badge.className = 'px-2 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30 animate-pulse';
             badge.textContent = 'ĐANG TẢI';
         }
     }
@@ -215,21 +250,29 @@ function updateTaskProgressInDom(taskId, progress, speed, status) {
 
 // ==================== TẢI DỮ LIỆU TÁC VỤ ====================
 async function loadTasks() {
+    if (_loadingTasks) return;
+    _loadingTasks = true;
     try {
         const sid = getSessionId();
-        const res = await fetch(`/api/tasks?limit=100&session_id=${encodeURIComponent(sid)}`);
+        const res = await fetchWithTimeout(`/api/tasks?limit=100&session_id=${encodeURIComponent(sid)}`, {}, 12000);
+        if (!res.ok) return;
         const data = await res.json();
         tasksCache = data.tasks || [];
         renderTasks();
     } catch (err) {
         console.error('Lỗi nạp tác vụ:', err);
+    } finally {
+        _loadingTasks = false;
     }
 }
 
 async function loadStats() {
+    if (_loadingStats) return;
+    _loadingStats = true;
     try {
         const sid = getSessionId();
-        const res = await fetch(`/api/stats?session_id=${encodeURIComponent(sid)}`);
+        const res = await fetchWithTimeout(`/api/stats?session_id=${encodeURIComponent(sid)}`, {}, 10000);
+        if (!res.ok) return;
         const stats = await res.json();
         document.getElementById('statTotal').textContent = stats.total || 0;
         document.getElementById('statCompleted').textContent = stats.completed || 0;
@@ -237,13 +280,23 @@ async function loadStats() {
         document.getElementById('statSize').textContent = formatBytes(stats.total_size || 0);
         document.getElementById('taskCountBadge').textContent = stats.total || 0;
 
-        // Tự động đồng bộ lại danh sách nếu có tác vụ đang chạy hoặc tổng số lệch DB (tránh treo UI ảo)
+        // Chỉ gọi loadTasks() khi có thay đổi số lượng/trạng thái hoặc WebSocket im ắng quá 4.5s lúc đang tải
+        const localDone = tasksCache.filter(t => ['DONE', 'READY'].includes(t.status)).length;
+        const localFailed = tasksCache.filter(t => t.status === 'FAILED').length;
         const hasActiveLocal = tasksCache.some(t => ['PENDING', 'DOWNLOADING', 'PROCESSING'].includes(t.status));
-        if (hasActiveLocal || Number(stats.pending || 0) > 0 || Number(stats.total || 0) !== tasksCache.length) {
+        const countChanged = (
+            Number(stats.total || 0) !== tasksCache.length ||
+            Number(stats.completed || 0) !== localDone ||
+            Number(stats.failed || 0) !== localFailed
+        );
+        const wsSilentTooLong = (hasActiveLocal || Number(stats.pending || 0) > 0) && (Date.now() - _lastWsActivity > 4500);
+        if (countChanged || wsSilentTooLong) {
             await loadTasks();
         }
     } catch (err) {
         console.error('Lỗi nạp thống kê:', err);
+    } finally {
+        _loadingStats = false;
     }
 }
 
@@ -648,7 +701,247 @@ async function saveInlineModePreset(silent = false) {
     }
 }
 
-// ==================== RENDER DANH SÁCH ====================
+// ==================== RENDER DANH SÁCH (CẬP NHẬT TỐI ƯU KHÔNG GIẬT NHÁY) ====================
+function _taskStructSig(task) {
+    const vars = Array.isArray(task.available_variants)
+        ? task.available_variants.map(v => `${v.key}:${v.file_size || 0}`).join(',')
+        : '';
+    const raw = [
+        task.id,
+        task.status,
+        task.title || '',
+        task.author || '',
+        task.thumbnail || '',
+        task.file_size || 0,
+        task.duration || 0,
+        task.error_log || '',
+        task.is_slideshow ? 1 : 0,
+        task.photo_count || 0,
+        task.audio_only ? 1 : 0,
+        vars,
+    ].join('|');
+    let h = 2166136261;
+    for (let i = 0; i < raw.length; i++) {
+        h ^= raw.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+}
+
+function buildTaskCardHtml(task, sig) {
+    const isDone = ['DONE', 'READY'].includes(task.status);
+    const isProcessing = ['DOWNLOADING', 'PROCESSING'].includes(task.status);
+    const isFailed = task.status === 'FAILED';
+    const isAudioOnly = Boolean(task.audio_only) || (String(task.final_path || '').toLowerCase().endsWith('.mp3') && String(task.raw_path || '').toLowerCase().endsWith('.mp3'));
+
+    // Icon nền tảng
+    let platformIcon = '<i class="fa-solid fa-globe text-slate-400"></i>';
+    if (task.platform === 'tiktok') platformIcon = '<i class="fa-brands fa-tiktok text-pink-400"></i>';
+    else if (task.platform === 'youtube') platformIcon = '<i class="fa-brands fa-youtube text-red-500"></i>';
+    else if (task.platform === 'facebook') platformIcon = '<i class="fa-brands fa-facebook text-blue-500"></i>';
+    else if (task.platform === 'instagram') platformIcon = '<i class="fa-brands fa-instagram text-fuchsia-400"></i>';
+    else if (task.platform === 'threads') platformIcon = '<i class="fa-brands fa-threads text-white"></i>';
+    else if (task.platform === 'telegram') platformIcon = '<i class="fa-brands fa-telegram text-sky-400"></i>';
+    else if (task.platform === 'twitter') platformIcon = '<i class="fa-brands fa-x-twitter text-slate-200"></i>';
+    else if (task.platform === 'douyin') platformIcon = '<i class="fa-solid fa-play text-orange-400"></i>';
+
+    // Badge trạng thái
+    let statusBadge = '';
+    if (task.status === 'DONE') {
+        statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">HOÀN TẤT</span>`;
+    } else if (task.status === 'READY') {
+        statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-purple-500/20 text-purple-400 border border-purple-500/30">ĐÃ CHỈNH SỬA</span>`;
+    } else if (task.status === 'DOWNLOADING') {
+        statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30 animate-pulse">ĐANG TẢI</span>`;
+    } else if (task.status === 'PROCESSING') {
+        statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-purple-500/20 text-purple-400 border border-purple-500/30 animate-pulse">ĐANG RENDER</span>`;
+    } else if (task.status === 'PENDING') {
+        statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-slate-700 text-slate-300">CHỜ TẢI</span>`;
+    } else if (isFailed) {
+        statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-400 border border-red-500/30">THẤT BẠI</span>`;
+    }
+
+    const thumb = task.thumbnail || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=200&auto=format&fit=crop&q=60';
+    const finalFile = task.final_path || task.raw_path || '';
+    const titleText = task.title || task.url;
+    const variants = Array.isArray(task.available_variants) ? task.available_variants : [];
+    const hasWatermarked = variants.some(v => v.key === 'watermarked');
+    const isSlideshow = Boolean(task.is_slideshow && task.photo_count > 0);
+
+    const photoGalleryChip = (isDone && isSlideshow) ? `
+        <button type="button" onclick="openPlayerEditor(${task.id}, 'photos', false)" class="px-2 py-0.5 rounded-md bg-sky-500/20 hover:bg-sky-500/35 text-[10px] font-bold text-sky-300 border border-sky-400/35 flex items-center space-x-1 transition" title="Xem & tải từng ảnh gốc">
+            <i class="fa-solid fa-images text-sky-400"></i>
+            <span>${task.photo_count} Ảnh Gốc</span>
+        </button>
+    ` : '';
+
+    const variantChipsHtml = isDone && (variants.length > 0 || isSlideshow) ? `
+        <div class="flex flex-wrap items-center gap-1 pt-1">
+            ${photoGalleryChip}
+            ${variants.map(v => `
+                <button type="button" onclick="openPlayerEditor(${task.id}, '${v.key}', false)" class="px-2 py-0.5 rounded-md bg-slate-800/90 hover:bg-indigo-600/30 text-[10px] font-semibold text-emerald-300 border border-emerald-500/25 flex items-center space-x-1 transition" title="Nhấn để xem trước bản ${v.label}">
+                    <i class="fa-solid ${v.media_type === 'audio' ? 'fa-music text-teal-400' : 'fa-circle-play text-emerald-400'}"></i>
+                    <span>${v.label} (${formatBytes(v.file_size)})</span>
+                </button>
+            `).join('')}
+        </div>
+    ` : '';
+
+    return `
+        <div id="task-card-${task.id}" data-sig="${sig}" class="task-card-item bg-slate-900/90 hover:bg-slate-900 border border-slate-700/80 rounded-2xl p-3.5 sm:p-4 transition-smooth flex flex-col gap-3 group shadow-md">
+            <!-- Top Row: Thumbnail + Info -->
+            <div class="flex items-center space-x-3.5 w-full min-w-0">
+                <div class="relative w-16 h-16 sm:w-20 sm:h-20 rounded-xl overflow-hidden bg-slate-950 flex-shrink-0 border border-slate-800">
+                    <img src="${thumb}" alt="thumb" loading="lazy" decoding="async" class="w-full h-full object-cover" onerror="this.src='https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=200&auto=format&fit=crop&q=60'">
+                    ${isDone && finalFile ? `
+                        <button onclick="openPlayerEditor(${task.id})" class="absolute inset-0 bg-black/40 hover:bg-black/60 flex items-center justify-center text-white text-lg transition opacity-90 sm:opacity-0 sm:group-hover:opacity-100" title="Xem &amp; Chỉnh sửa">
+                            <i class="fa-solid ${isAudioOnly ? 'fa-headphones' : 'fa-play'}"></i>
+                        </button>
+                    ` : ''}
+                </div>
+
+                <div class="flex-1 min-w-0 space-y-1">
+                    <div class="flex items-center space-x-2">
+                        ${platformIcon}
+                        <span class="text-xs text-slate-400 truncate max-w-[120px] sm:max-w-none">${task.author || task.platform}</span>
+                        ${statusBadge}
+                    </div>
+                    <h4 class="text-sm font-semibold text-white truncate max-w-xl" title="${titleText}">${titleText}</h4>
+                    
+                    <!-- Progress bar or File info -->
+                    ${isProcessing || task.status === 'PENDING' ? `
+                        <div class="space-y-1 pt-1">
+                            <div class="w-full bg-slate-800 rounded-full h-2 overflow-hidden border border-slate-700">
+                                <div id="bar-${task.id}" class="bg-gradient-to-r from-emerald-500 to-teal-400 h-2 rounded-full transition-all duration-300" style="width: ${task.progress || 0}%"></div>
+                            </div>
+                            <div class="flex justify-between text-[11px] text-slate-400">
+                                <span id="spd-${task.id}">${task.speed || 'Đang chuẩn bị...'}</span>
+                                <span id="pct-${task.id}" class="font-bold text-emerald-400">${task.progress || 0}%</span>
+                            </div>
+                        </div>
+                    ` : `
+                        <div class="flex flex-wrap items-center gap-3 text-xs text-slate-400 pt-0.5">
+                            ${task.file_size ? `<span><i class="fa-regular fa-file text-slate-500 mr-1"></i>${formatBytes(task.file_size)}</span>` : ''}
+                            ${task.duration ? `<span><i class="fa-regular fa-clock text-slate-500 mr-1"></i>${Math.round(task.duration)}s</span>` : ''}
+                            <span class="text-slate-500">${task.created_at || ''}</span>
+                        </div>
+                        ${variantChipsHtml}
+                    `}
+
+                    ${isFailed && task.error_log ? `
+                        <p class="text-xs text-red-400 truncate max-w-lg"><i class="fa-solid fa-triangle-exclamation mr-1"></i>${task.error_log}</p>
+                    ` : ''}
+                </div>
+            </div>
+
+            <!-- Bottom Row: Các Nút Xem Trước, Chỉnh Sửa & Tải Từng Phiên Bản -->
+            ${isDone && finalFile ? `
+                <div class="pt-2.5 border-t border-slate-800/80 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
+                    ${isAudioOnly ? `
+                        <div class="flex flex-wrap gap-1.5 flex-1">
+                            <button onclick="openPlayerEditor(${task.id}, 'audio', true)" class="py-2 px-3 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-300 text-xs font-bold transition flex items-center space-x-1.5 border border-teal-500/30 active:scale-95">
+                                <i class="fa-solid fa-headphones"></i>
+                                <span>Nghe Thử &amp; Tùy Chỉnh MP3</span>
+                            </button>
+                            <a href="/api/download/${task.id}?type=audio" download class="py-2 px-3 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-bold transition flex items-center space-x-1.5 border border-cyan-500/30 active:scale-95">
+                                <i class="fa-solid fa-cloud-arrow-down"></i>
+                                <span>Tải MP3 Về Máy</span>
+                            </a>
+                            ${isSlideshow ? `
+                                <button onclick="openPlayerEditor(${task.id}, 'photos', true)" class="py-2 px-3 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 text-xs font-bold transition flex items-center space-x-1.5 border border-sky-500/35 active:scale-95">
+                                    <i class="fa-solid fa-images"></i>
+                                    <span>Xem &amp; Tải ${task.photo_count} Ảnh</span>
+                                </button>
+                                <a href="/api/download/${task.id}?type=clean" download class="py-2 px-3 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-xs font-bold transition flex items-center space-x-1.5 border border-emerald-500/30 active:scale-95">
+                                    <i class="fa-solid fa-video"></i>
+                                    <span>Ghép Video + Nhạc</span>
+                                </a>
+                            ` : ''}
+                        </div>
+                    ` : `
+                        <div class="grid grid-cols-2 ${isSlideshow ? 'sm:grid-cols-6' : 'sm:grid-cols-5'} gap-1.5 flex-1">
+                            <a href="/api/download/${task.id}?type=clean" download class="py-2 px-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 hover:text-emerald-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-emerald-500/30 text-center active:scale-95" title="${isSlideshow ? 'Tải Video Ảnh Slideshow có đủ nhạc nền' : 'Tải video sạch gốc không logo'}">
+                                <i class="fa-solid fa-video"></i>
+                                <span>${isSlideshow ? 'Video + Nhạc' : 'Video Sạch'}</span>
+                            </a>
+
+                            ${isSlideshow ? `
+                                <button onclick="openPlayerEditor(${task.id}, 'photos', false)" class="py-2 px-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 hover:text-white text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-sky-500/35 text-center active:scale-95" title="Xem trước và tải ảnh gốc (hoặc gói ZIP)">
+                                    <i class="fa-solid fa-images"></i>
+                                    <span>Tải ${task.photo_count} Ảnh</span>
+                                </button>
+                            ` : ''}
+
+                            <a href="/api/download/${task.id}?type=processed" download class="py-2 px-2 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-400 hover:text-purple-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-purple-500/30 text-center active:scale-95" title="Tải video 9:16 đã lách bản quyền">
+                                <i class="fa-solid fa-wand-magic-sparkles"></i>
+                                <span>Lách 9:16</span>
+                            </a>
+
+                            ${hasWatermarked ? `
+                                <a href="/api/download/${task.id}?type=watermarked" download class="py-2 px-2 rounded-lg bg-pink-500/20 hover:bg-pink-500/30 text-pink-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-pink-500/35 text-center active:scale-95" title="Tải bản đã đóng dấu thương hiệu">
+                                    <i class="fa-solid fa-stamp"></i>
+                                    <span>Bản Đóng Dấu</span>
+                                </a>
+                            ` : `
+                                <button onclick="openWatermarkModal(${task.id})" class="py-2 px-2 rounded-lg bg-pink-500/15 hover:bg-pink-500/25 text-pink-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-pink-500/30 text-center active:scale-95" title="Đóng dấu &amp; xem trước">
+                                    <i class="fa-solid fa-stamp"></i>
+                                    <span>Đóng Dấu</span>
+                                </button>
+                            `}
+
+                            <a href="/api/download/${task.id}?type=compressed" download class="py-2 px-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-400 hover:text-amber-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-amber-500/30 text-center active:scale-95" title="Nén siêu nhẹ giảm 60-70% dung lượng gửi Zalo/Telegram">
+                                <i class="fa-solid fa-file-zipper"></i>
+                                <span>Nén Gọn</span>
+                            </a>
+
+                            <a href="/api/download/${task.id}?type=audio" download class="py-2 px-2 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-400 hover:text-cyan-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-cyan-500/30 text-center active:scale-95" title="Tách và tải âm thanh MP3">
+                                <i class="fa-solid fa-music"></i>
+                                <span>Tải MP3</span>
+                            </a>
+                        </div>
+                    `}
+
+                    <!-- Các công cụ: Xem & Chỉnh Sửa, AI Studio, Highlights, mở thư mục, xóa -->
+                    <div class="flex items-center justify-end space-x-1.5 pt-1 sm:pt-0">
+                        <button onclick="openPlayerEditor(${task.id}, null, true)" class="px-2.5 py-1.5 rounded-lg bg-indigo-500/25 hover:bg-indigo-500/40 text-indigo-300 hover:text-white text-[11px] sm:text-xs font-bold transition flex items-center space-x-1 border border-indigo-400/40 active:scale-95" title="Mở trình Xem Trước Các Bản Đã Chỉnh Sửa &amp; Tùy Chỉnh 4 Tính Năng">
+                            <i class="fa-solid fa-sliders"></i>
+                            <span>Xem &amp; Chỉnh Sửa</span>
+                        </button>
+                        ${!isAudioOnly ? `
+                            <button onclick="openAiStudio(${task.id})" class="px-2.5 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-400 hover:text-purple-300 text-[11px] sm:text-xs font-bold transition flex items-center space-x-1 border border-purple-500/30 active:scale-95" title="Tạo phụ đề CapCut &amp; Lồng tiếng AI">
+                                <i class="fa-solid fa-wand-magic-sparkles"></i>
+                                <span class="hidden sm:inline">AI Studio</span>
+                            </button>
+                            <button onclick="openHighlightsModal(${task.id})" class="px-2.5 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-400 hover:text-cyan-300 text-[11px] sm:text-xs font-bold transition flex items-center space-x-1 border border-cyan-500/30 active:scale-95" title="AI Cắt 3-5 clip ngắn 9:16 Shorts/TikTok">
+                                <i class="fa-solid fa-scissors"></i>
+                                <span class="hidden sm:inline">Highlights</span>
+                            </button>
+                        ` : ''}
+                        <button onclick="openFolder('${encodeURIComponent(finalFile)}')" class="hidden sm:inline-flex p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 hover:text-amber-300 text-xs font-semibold transition" title="Mở trong Thư mục Windows">
+                            <i class="fa-regular fa-folder-open"></i>
+                        </button>
+                        <button onclick="deleteTask(${task.id}, true)" class="p-2 rounded-lg bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-400 text-xs font-semibold transition" title="Xóa">
+                            <i class="fa-regular fa-trash-can"></i>
+                        </button>
+                    </div>
+                </div>
+            ` : `
+                <div class="flex items-center justify-end space-x-1.5">
+                    ${isFailed ? `
+                        <button onclick="retryTask(${task.id})" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 hover:text-amber-300 text-xs font-semibold transition flex items-center space-x-1" title="Thử lại">
+                            <i class="fa-solid fa-rotate-right"></i>
+                            <span>Thử lại</span>
+                        </button>
+                    ` : ''}
+                    <button onclick="deleteTask(${task.id}, true)" class="p-2 rounded-lg bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-400 text-xs font-semibold transition" title="Xóa">
+                        <i class="fa-regular fa-trash-can"></i>
+                    </button>
+                </div>
+            `}
+        </div>
+    `;
+}
+
 function renderTasks() {
     const listEl = document.getElementById('taskList');
     if (!listEl) return;
@@ -663,228 +956,40 @@ function renderTasks() {
     }
 
     if (filtered.length === 0) {
-        listEl.innerHTML = `
-            <div class="text-center py-12 text-slate-500 space-y-2">
-                <i class="fa-solid fa-cloud-arrow-down text-4xl text-slate-600"></i>
-                <p class="text-sm">Chưa có video nào trong mục này của bạn.</p>
-            </div>
-        `;
+        if (!listEl.dataset.emptyRendered) {
+            listEl.dataset.emptyRendered = '1';
+            listEl.innerHTML = `
+                <div class="text-center py-12 text-slate-500 space-y-2">
+                    <i class="fa-solid fa-cloud-arrow-down text-4xl text-slate-600"></i>
+                    <p class="text-sm">Chưa có video nào trong mục này của bạn.</p>
+                </div>
+            `;
+        }
+        return;
+    }
+    delete listEl.dataset.emptyRendered;
+
+    // Kiểm tra có thể cập nhật từng thẻ (incremental) mà không phá hủy DOM cũ hay nháy ảnh thumbnail
+    const existingCards = Array.from(listEl.children);
+    const sameOrder = (
+        existingCards.length === filtered.length &&
+        existingCards.every((el, idx) => el.id === `task-card-${filtered[idx].id}`)
+    );
+
+    if (sameOrder) {
+        filtered.forEach((task, idx) => {
+            const cardEl = existingCards[idx];
+            const sig = _taskStructSig(task);
+            if (cardEl.dataset.sig !== sig) {
+                cardEl.outerHTML = buildTaskCardHtml(task, sig);
+            } else if (['PENDING', 'DOWNLOADING', 'PROCESSING'].includes(task.status)) {
+                updateTaskProgressInDom(task.id, task.progress, task.speed, task.status);
+            }
+        });
         return;
     }
 
-    listEl.innerHTML = filtered.map(task => {
-        const isDone = ['DONE', 'READY'].includes(task.status);
-        const isProcessing = ['DOWNLOADING', 'PROCESSING'].includes(task.status);
-        const isFailed = task.status === 'FAILED';
-        const isAudioOnly = Boolean(task.audio_only) || (String(task.final_path || '').toLowerCase().endsWith('.mp3') && String(task.raw_path || '').toLowerCase().endsWith('.mp3'));
-
-        // Icon nền tảng
-        let platformIcon = '<i class="fa-solid fa-globe text-slate-400"></i>';
-        if (task.platform === 'tiktok') platformIcon = '<i class="fa-brands fa-tiktok text-pink-400"></i>';
-        else if (task.platform === 'youtube') platformIcon = '<i class="fa-brands fa-youtube text-red-500"></i>';
-        else if (task.platform === 'facebook') platformIcon = '<i class="fa-brands fa-facebook text-blue-500"></i>';
-        else if (task.platform === 'instagram') platformIcon = '<i class="fa-brands fa-instagram text-fuchsia-400"></i>';
-        else if (task.platform === 'threads') platformIcon = '<i class="fa-brands fa-threads text-white"></i>';
-        else if (task.platform === 'telegram') platformIcon = '<i class="fa-brands fa-telegram text-sky-400"></i>';
-        else if (task.platform === 'twitter') platformIcon = '<i class="fa-brands fa-x-twitter text-slate-200"></i>';
-        else if (task.platform === 'douyin') platformIcon = '<i class="fa-solid fa-play text-orange-400"></i>';
-
-        // Badge trạng thái
-        let statusBadge = '';
-        if (task.status === 'DONE') {
-            statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">HOÀN TẤT</span>`;
-        } else if (task.status === 'READY') {
-            statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-purple-500/20 text-purple-400 border border-purple-500/30">ĐÃ CHỈNH SỬA</span>`;
-        } else if (task.status === 'DOWNLOADING') {
-            statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-amber-500/20 text-amber-400 border border-amber-500/30 animate-pulse">ĐANG TẢI</span>`;
-        } else if (task.status === 'PROCESSING') {
-            statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-purple-500/20 text-purple-400 border border-purple-500/30 animate-pulse">ĐANG RENDER</span>`;
-        } else if (task.status === 'PENDING') {
-            statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-slate-700 text-slate-300">CHỜ TẢI</span>`;
-        } else if (isFailed) {
-            statusBadge = `<span id="badge-${task.id}" class="px-2 py-0.5 rounded text-[11px] font-bold bg-red-500/20 text-red-400 border border-red-500/30">THẤT BẠI</span>`;
-        }
-
-        const thumb = task.thumbnail || 'https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=200&auto=format&fit=crop&q=60';
-        const finalFile = task.final_path || task.raw_path || '';
-        const titleText = task.title || task.url;
-        const variants = Array.isArray(task.available_variants) ? task.available_variants : [];
-        const hasWatermarked = variants.some(v => v.key === 'watermarked');
-        const isSlideshow = Boolean(task.is_slideshow && task.photo_count > 0);
-
-        const photoGalleryChip = (isDone && isSlideshow) ? `
-            <button type="button" onclick="openPlayerEditor(${task.id}, 'photos', false)" class="px-2 py-0.5 rounded-md bg-sky-500/20 hover:bg-sky-500/35 text-[10px] font-bold text-sky-300 border border-sky-400/35 flex items-center space-x-1 transition" title="Xem & tải từng ảnh gốc">
-                <i class="fa-solid fa-images text-sky-400"></i>
-                <span>${task.photo_count} Ảnh Gốc</span>
-            </button>
-        ` : '';
-
-        const variantChipsHtml = isDone && (variants.length > 0 || isSlideshow) ? `
-            <div class="flex flex-wrap items-center gap-1 pt-1">
-                ${photoGalleryChip}
-                ${variants.map(v => `
-                    <button type="button" onclick="openPlayerEditor(${task.id}, '${v.key}', false)" class="px-2 py-0.5 rounded-md bg-slate-800/90 hover:bg-indigo-600/30 text-[10px] font-semibold text-emerald-300 border border-emerald-500/25 flex items-center space-x-1 transition" title="Nhấn để xem trước bản ${v.label}">
-                        <i class="fa-solid ${v.media_type === 'audio' ? 'fa-music text-teal-400' : 'fa-circle-play text-emerald-400'}"></i>
-                        <span>${v.label} (${formatBytes(v.file_size)})</span>
-                    </button>
-                `).join('')}
-            </div>
-        ` : '';
-
-        return `
-            <div class="bg-slate-900/90 hover:bg-slate-900 border border-slate-700/80 rounded-2xl p-3.5 sm:p-4 transition flex flex-col gap-3 group shadow-md">
-                <!-- Top Row: Thumbnail + Info -->
-                <div class="flex items-center space-x-3.5 w-full min-w-0">
-                    <div class="relative w-16 h-16 sm:w-20 sm:h-20 rounded-xl overflow-hidden bg-slate-950 flex-shrink-0 border border-slate-800">
-                        <img src="${thumb}" alt="thumb" class="w-full h-full object-cover" onerror="this.src='https://images.unsplash.com/photo-1618005182384-a83a8bd57fbe?w=200&auto=format&fit=crop&q=60'">
-                        ${isDone && finalFile ? `
-                            <button onclick="openPlayerEditor(${task.id})" class="absolute inset-0 bg-black/40 hover:bg-black/60 flex items-center justify-center text-white text-lg transition opacity-90 sm:opacity-0 sm:group-hover:opacity-100" title="Xem &amp; Chỉnh sửa">
-                                <i class="fa-solid ${isAudioOnly ? 'fa-headphones' : 'fa-play'}"></i>
-                            </button>
-                        ` : ''}
-                    </div>
-
-                    <div class="flex-1 min-w-0 space-y-1">
-                        <div class="flex items-center space-x-2">
-                            ${platformIcon}
-                            <span class="text-xs text-slate-400 truncate max-w-[120px] sm:max-w-none">${task.author || task.platform}</span>
-                            ${statusBadge}
-                        </div>
-                        <h4 class="text-sm font-semibold text-white truncate max-w-xl" title="${titleText}">${titleText}</h4>
-                        
-                        <!-- Progress bar or File info -->
-                        ${isProcessing || task.status === 'PENDING' ? `
-                            <div class="space-y-1 pt-1">
-                                <div class="w-full bg-slate-800 rounded-full h-2 overflow-hidden border border-slate-700">
-                                    <div id="bar-${task.id}" class="bg-gradient-to-r from-emerald-500 to-teal-400 h-2 rounded-full transition-all duration-300" style="width: ${task.progress || 0}%"></div>
-                                </div>
-                                <div class="flex justify-between text-[11px] text-slate-400">
-                                    <span id="spd-${task.id}">${task.speed || 'Đang chuẩn bị...'}</span>
-                                    <span id="pct-${task.id}" class="font-bold text-emerald-400">${task.progress || 0}%</span>
-                                </div>
-                            </div>
-                        ` : `
-                            <div class="flex flex-wrap items-center gap-3 text-xs text-slate-400 pt-0.5">
-                                ${task.file_size ? `<span><i class="fa-regular fa-file text-slate-500 mr-1"></i>${formatBytes(task.file_size)}</span>` : ''}
-                                ${task.duration ? `<span><i class="fa-regular fa-clock text-slate-500 mr-1"></i>${Math.round(task.duration)}s</span>` : ''}
-                                <span class="text-slate-500">${task.created_at || ''}</span>
-                            </div>
-                            ${variantChipsHtml}
-                        `}
-
-                        ${isFailed && task.error_log ? `
-                            <p class="text-xs text-red-400 truncate max-w-lg"><i class="fa-solid fa-triangle-exclamation mr-1"></i>${task.error_log}</p>
-                        ` : ''}
-                    </div>
-                </div>
-
-                <!-- Bottom Row: Các Nút Xem Trước, Chỉnh Sửa & Tải Từng Phiên Bản -->
-                ${isDone && finalFile ? `
-                    <div class="pt-2.5 border-t border-slate-800/80 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2">
-                        ${isAudioOnly ? `
-                            <div class="flex flex-wrap gap-1.5 flex-1">
-                                <button onclick="openPlayerEditor(${task.id}, 'audio', true)" class="py-2 px-3 rounded-lg bg-teal-500/20 hover:bg-teal-500/30 text-teal-300 text-xs font-bold transition flex items-center space-x-1.5 border border-teal-500/30 active:scale-95">
-                                    <i class="fa-solid fa-headphones"></i>
-                                    <span>Nghe Thử &amp; Tùy Chỉnh MP3</span>
-                                </button>
-                                <a href="/api/download/${task.id}?type=audio" download class="py-2 px-3 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 text-xs font-bold transition flex items-center space-x-1.5 border border-cyan-500/30 active:scale-95">
-                                    <i class="fa-solid fa-cloud-arrow-down"></i>
-                                    <span>Tải MP3 Về Máy</span>
-                                </a>
-                                ${isSlideshow ? `
-                                    <button onclick="openPlayerEditor(${task.id}, 'photos', true)" class="py-2 px-3 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 text-xs font-bold transition flex items-center space-x-1.5 border border-sky-500/35 active:scale-95">
-                                        <i class="fa-solid fa-images"></i>
-                                        <span>Xem &amp; Tải ${task.photo_count} Ảnh</span>
-                                    </button>
-                                    <a href="/api/download/${task.id}?type=clean" download class="py-2 px-3 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 text-xs font-bold transition flex items-center space-x-1.5 border border-emerald-500/30 active:scale-95">
-                                        <i class="fa-solid fa-video"></i>
-                                        <span>Ghép Video + Nhạc</span>
-                                    </a>
-                                ` : ''}
-                            </div>
-                        ` : `
-                            <div class="grid grid-cols-2 ${isSlideshow ? 'sm:grid-cols-6' : 'sm:grid-cols-5'} gap-1.5 flex-1">
-                                <a href="/api/download/${task.id}?type=clean" download class="py-2 px-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-400 hover:text-emerald-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-emerald-500/30 text-center active:scale-95" title="${isSlideshow ? 'Tải Video Ảnh Slideshow có đủ nhạc nền' : 'Tải video sạch gốc không logo'}">
-                                    <i class="fa-solid fa-video"></i>
-                                    <span>${isSlideshow ? 'Video + Nhạc' : 'Video Sạch'}</span>
-                                </a>
-
-                                ${isSlideshow ? `
-                                    <button onclick="openPlayerEditor(${task.id}, 'photos', false)" class="py-2 px-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 text-sky-300 hover:text-white text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-sky-500/35 text-center active:scale-95" title="Xem trước và tải ảnh gốc (hoặc gói ZIP)">
-                                        <i class="fa-solid fa-images"></i>
-                                        <span>Tải ${task.photo_count} Ảnh</span>
-                                    </button>
-                                ` : ''}
-
-                                <a href="/api/download/${task.id}?type=processed" download class="py-2 px-2 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-400 hover:text-purple-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-purple-500/30 text-center active:scale-95" title="Tải video 9:16 đã lách bản quyền">
-                                    <i class="fa-solid fa-wand-magic-sparkles"></i>
-                                    <span>Lách 9:16</span>
-                                </a>
-
-                                ${hasWatermarked ? `
-                                    <a href="/api/download/${task.id}?type=watermarked" download class="py-2 px-2 rounded-lg bg-pink-500/20 hover:bg-pink-500/30 text-pink-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-pink-500/35 text-center active:scale-95" title="Tải bản đã đóng dấu thương hiệu">
-                                        <i class="fa-solid fa-stamp"></i>
-                                        <span>Bản Đóng Dấu</span>
-                                    </a>
-                                ` : `
-                                    <button onclick="openWatermarkModal(${task.id})" class="py-2 px-2 rounded-lg bg-pink-500/15 hover:bg-pink-500/25 text-pink-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-pink-500/30 text-center active:scale-95" title="Đóng dấu &amp; xem trước">
-                                        <i class="fa-solid fa-stamp"></i>
-                                        <span>Đóng Dấu</span>
-                                    </button>
-                                `}
-
-                                <a href="/api/download/${task.id}?type=compressed" download class="py-2 px-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-400 hover:text-amber-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-amber-500/30 text-center active:scale-95" title="Nén siêu nhẹ giảm 60-70% dung lượng gửi Zalo/Telegram">
-                                    <i class="fa-solid fa-file-zipper"></i>
-                                    <span>Nén Gọn</span>
-                                </a>
-
-                                <a href="/api/download/${task.id}?type=audio" download class="py-2 px-2 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-400 hover:text-cyan-300 text-[11px] sm:text-xs font-bold transition flex items-center justify-center space-x-1 border border-cyan-500/30 text-center active:scale-95" title="Tách và tải âm thanh MP3">
-                                    <i class="fa-solid fa-music"></i>
-                                    <span>Tải MP3</span>
-                                </a>
-                            </div>
-                        `}
-
-                        <!-- Các công cụ: Xem & Chỉnh Sửa, AI Studio, Highlights, mở thư mục, xóa -->
-                        <div class="flex items-center justify-end space-x-1.5 pt-1 sm:pt-0">
-                            <button onclick="openPlayerEditor(${task.id}, null, true)" class="px-2.5 py-1.5 rounded-lg bg-indigo-500/25 hover:bg-indigo-500/40 text-indigo-300 hover:text-white text-[11px] sm:text-xs font-bold transition flex items-center space-x-1 border border-indigo-400/40 active:scale-95" title="Mở trình Xem Trước Các Bản Đã Chỉnh Sửa &amp; Tùy Chỉnh 4 Tính Năng">
-                                <i class="fa-solid fa-sliders"></i>
-                                <span>Xem &amp; Chỉnh Sửa</span>
-                            </button>
-                            ${!isAudioOnly ? `
-                                <button onclick="openAiStudio(${task.id})" class="px-2.5 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 text-purple-400 hover:text-purple-300 text-[11px] sm:text-xs font-bold transition flex items-center space-x-1 border border-purple-500/30 active:scale-95" title="Tạo phụ đề CapCut &amp; Lồng tiếng AI">
-                                    <i class="fa-solid fa-wand-magic-sparkles"></i>
-                                    <span class="hidden sm:inline">AI Studio</span>
-                                </button>
-                                <button onclick="openHighlightsModal(${task.id})" class="px-2.5 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-400 hover:text-cyan-300 text-[11px] sm:text-xs font-bold transition flex items-center space-x-1 border border-cyan-500/30 active:scale-95" title="AI Cắt 3-5 clip ngắn 9:16 Shorts/TikTok">
-                                    <i class="fa-solid fa-scissors"></i>
-                                    <span class="hidden sm:inline">Highlights</span>
-                                </button>
-                            ` : ''}
-                            <button onclick="openFolder('${encodeURIComponent(finalFile)}')" class="hidden sm:inline-flex p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 hover:text-amber-300 text-xs font-semibold transition" title="Mở trong Thư mục Windows">
-                                <i class="fa-regular fa-folder-open"></i>
-                            </button>
-                            <button onclick="deleteTask(${task.id}, true)" class="p-2 rounded-lg bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-400 text-xs font-semibold transition" title="Xóa">
-                                <i class="fa-regular fa-trash-can"></i>
-                            </button>
-                        </div>
-                    </div>
-                ` : `
-                    <div class="flex items-center justify-end space-x-1.5">
-                        ${isFailed ? `
-                            <button onclick="retryTask(${task.id})" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 hover:text-amber-300 text-xs font-semibold transition flex items-center space-x-1" title="Thử lại">
-                                <i class="fa-solid fa-rotate-right"></i>
-                                <span>Thử lại</span>
-                            </button>
-                        ` : ''}
-                        <button onclick="deleteTask(${task.id}, true)" class="p-2 rounded-lg bg-slate-800 hover:bg-red-500/20 text-slate-400 hover:text-red-400 text-xs font-semibold transition" title="Xóa">
-                            <i class="fa-regular fa-trash-can"></i>
-                        </button>
-                    </div>
-                `}
-            </div>
-        `;
-    }).join('');
+    listEl.innerHTML = filtered.map(task => buildTaskCardHtml(task, _taskStructSig(task))).join('');
 }
 
 // ==================== HÀNH ĐỘNG NGƯỜI DÙNG ====================
@@ -897,19 +1002,20 @@ async function handleDownloadSubmit(e) {
     const mode = document.querySelector('input[name="downloadMode"]:checked')?.value || 'video';
     const quality = document.getElementById('qualitySelect')?.value || '1080p';
 
-    await saveInlineModePreset(true);
-
     const btn = document.getElementById('btnSubmit');
 
     btn.disabled = true;
     btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i><span>ĐANG NẠP...</span>`;
 
     try {
-        const res = await fetch('/api/tasks', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: url, format_type: mode, quality: quality, session_id: getSessionId() })
-        });
+        const [, res] = await Promise.all([
+            saveInlineModePreset(true),
+            fetchWithTimeout('/api/tasks', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ url: url, format_type: mode, quality: quality, session_id: getSessionId() })
+            }, 15000),
+        ]);
         const data = await res.json();
         if (res.ok) {
             if (data.count && data.count > 1) {
@@ -1194,7 +1300,7 @@ function playVideo(taskId, encodedPath, encodedTitle) {
         video.load();
         video.play().catch(() => {});
     }
-    modal?.classList.remove('hidden');
+    openModal('playerModal');
 }
 
 function populatePlayerEditorDefaults(meta = null) {
@@ -1301,11 +1407,15 @@ async function openPlayerEditor(taskId, defaultVariant = null, openEditor = fals
     populatePlayerEditorDefaults();
     const customSec = document.getElementById('playerCustomizerSection');
     if (customSec) customSec.classList.toggle('hidden', !openEditor);
+    const bar = document.getElementById('playerVariantBar');
+    if (bar) {
+        bar.innerHTML = `<span class="text-xs text-slate-400 px-2 py-1"><i class="fa-solid fa-spinner fa-spin mr-1 text-emerald-400"></i>Đang tải các phiên bản...</span>`;
+    }
 
-    modal?.classList.remove('hidden');
+    openModal('playerModal');
 
     try {
-        const res = await fetch(`/api/tasks/${taskId}/variants`);
+        const res = await fetchWithTimeout(`/api/tasks/${taskId}/variants`, {}, 15000);
         const data = await res.json();
         if (res.ok && Array.isArray(data.variants)) {
             currentPreviewVariants = data.variants;
@@ -1595,6 +1705,11 @@ async function submitPlayerCustomEdit(modeType) {
     }
 }
 
+function _syncBodyModalLock() {
+    const anyOpen = Array.from(document.querySelectorAll('[id$="Modal"]')).some(m => !m.classList.contains('hidden'));
+    document.body.classList.toggle('modal-locked', anyOpen);
+}
+
 function closePlayerModal() {
     const modal = document.getElementById('playerModal');
     const video = document.getElementById('videoElement');
@@ -1611,6 +1726,7 @@ function closePlayerModal() {
     }
     document.getElementById('playerPhotosWrap')?.classList.add('hidden');
     modal?.classList.add('hidden');
+    _syncBodyModalLock();
 }
 
 // ==================== TIỆN ÍCH GIAO DIỆN ====================
@@ -1633,6 +1749,7 @@ function openModal(id) {
     const el = document.getElementById(id);
     if (!el) return;
     el.classList.remove('hidden');
+    _syncBodyModalLock();
     if (id === 'settingsModal') {
         loadCookieStatus();
         loadAiKeysStatus();
@@ -1764,6 +1881,7 @@ function closeModal(id) {
     }
     const el = document.getElementById(id);
     if (el) el.classList.add('hidden');
+    _syncBodyModalLock();
 }
 
 // Đóng modal khi bấm Escape hoặc bấm ra vùng mờ bên ngoài
@@ -1826,11 +1944,20 @@ function formatBytes(bytes, decimals = 1) {
 
 // ==================== KIỂM TRA CHẾ ĐỘ & ĐỒNG BỘ CLOUD - DESKTOP ====================
 async function checkSmartModeStatus() {
+    if (_checkingSmartMode) return;
+    _checkingSmartMode = true;
     try {
-        const res = await fetch('/api/tunnel/status');
+        const res = await fetchWithTimeout('/api/tunnel/status', {}, 8000);
+        if (!res.ok) return;
         const data = await res.json();
         const banner = document.getElementById('smartModeBanner');
         if (!banner) return;
+
+        const nextKey = `${data.is_cloud ? 1 : 0}|${data.is_node_online ? 1 : 0}|${data.tunnel_url || ''}`;
+        if (nextKey === _lastSmartBannerKey && !banner.classList.contains('hidden')) {
+            return;
+        }
+        _lastSmartBannerKey = nextKey;
 
         if (data.is_cloud) {
             // Mở trên máy chủ Cloud Render
@@ -1878,25 +2005,29 @@ async function checkSmartModeStatus() {
             `;
             banner.classList.remove('hidden');
         }
-    } catch (e) {}
+    } catch (e) {} finally {
+        _checkingSmartMode = false;
+    }
 }
 
 // ==================== MỞ LIÊN KẾT ĐIỆN THOẠI ====================
 async function openMobileModal() {
     let finalUrl = window.location.origin;
-    try {
-        const res = await fetch('/api/tunnel');
-        const data = await res.json();
-        if (data.public_url) {
-            finalUrl = data.public_url;
-        }
-    } catch (e) {}
-
     const txt = document.getElementById('mobileUrlText');
     const qr = document.getElementById('mobileQrImg');
     if (txt) txt.textContent = finalUrl;
     if (qr) qr.src = `https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(finalUrl)}`;
     openModal('mobileModal');
+
+    try {
+        const res = await fetchWithTimeout('/api/tunnel', {}, 6000);
+        const data = await res.json();
+        if (data.public_url && data.public_url !== finalUrl) {
+            finalUrl = data.public_url;
+            if (txt) txt.textContent = finalUrl;
+            if (qr) qr.src = `https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(finalUrl)}`;
+        }
+    } catch (e) {}
 }
 
 function copyMobileUrl() {
@@ -1915,6 +2046,16 @@ let aiBlurBox = { x: 0.05, y: 0.78, w: 0.90, h: 0.16 };
 let aiBlurFrameImg = null;
 let aiBlurDragging = false;
 let aiBlurDragStart = null;
+let _aiBlurRafPending = false;
+
+function scheduleAiBlurDraw() {
+    if (_aiBlurRafPending) return;
+    _aiBlurRafPending = true;
+    requestAnimationFrame(() => {
+        _aiBlurRafPending = false;
+        drawAiBlurPreview();
+    });
+}
 
 function initAiBlurCanvasListeners() {
     const cv = document.getElementById('aiBlurPreviewCanvas');
@@ -1944,12 +2085,12 @@ function initAiBlurCanvasListeners() {
             w: Math.max(0.04, Math.abs(cur.x - aiBlurDragStart.x)),
             h: Math.max(0.03, Math.abs(cur.y - aiBlurDragStart.y)),
         };
-        drawAiBlurPreview();
+        scheduleAiBlurDraw();
     };
     const onUp = () => { aiBlurDragging = false; };
 
     cv.addEventListener('mousedown', onDown);
-    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mousemove', onMove, { passive: true });
     window.addEventListener('mouseup', onUp);
     cv.addEventListener('touchstart', onDown, { passive: true });
     cv.addEventListener('touchmove', onMove, { passive: true });
@@ -2035,18 +2176,23 @@ async function openAiStudio(taskId, defaultTab = 'captions') {
 
     const srtEl = document.getElementById('captionSrtEditor');
     if (srtEl) srtEl.value = '';
-    try {
-        const r = await fetch(`/api/ai/srt/${taskId}`);
-        const d = await r.json();
-        if (d.exists && d.srt_text && srtEl) srtEl.value = d.srt_text;
-    } catch (_) {}
+
+    // Mở modal tức thì ngay khi click, sau đó tải SRT & khung hình song song
+    switchAiTab(defaultTab);
+    openModal('aiStudioModal');
 
     if (document.getElementById('aiBlurEnable')?.checked) {
         loadAiBlurFrameImage();
     }
 
-    switchAiTab(defaultTab);
-    openModal('aiStudioModal');
+    try {
+        const r = await fetchWithTimeout(`/api/ai/srt/${taskId}`, {}, 8000);
+        if (!r.ok) return;
+        const d = await r.json();
+        if (currentAiTaskId === taskId && d.exists && d.srt_text && srtEl) {
+            srtEl.value = d.srt_text;
+        }
+    } catch (_) {}
 }
 
 function switchAiTab(tab) {
@@ -2800,7 +2946,9 @@ let aiWmState = {
     startY: 0,
     lastX: 0,
     lastY: 0,
-    boxSnapshot: null,
+    boxSnapCanvas: null,
+    moveRaf: 0,
+    pendingMoveEvent: null,
     history: [],        // Array of ImageData (max 12)
     eventsBound: false,
     serverLama: null,
@@ -3045,23 +3193,33 @@ function onAiWmPointerDown(e) {
     aiWmState.lastX = x;
     aiWmState.lastY = y;
 
-    const ctx = mask.getContext('2d', { willReadFrequently: true });
+    const ctx = mask.getContext('2d');
     if (aiWmState.tool === 'box') {
-        aiWmState.boxSnapshot = ctx.getImageData(0, 0, mask.width, mask.height);
+        if (!aiWmState.boxSnapCanvas) {
+            aiWmState.boxSnapCanvas = document.createElement('canvas');
+        }
+        aiWmState.boxSnapCanvas.width = mask.width;
+        aiWmState.boxSnapCanvas.height = mask.height;
+        aiWmState.boxSnapCanvas.getContext('2d').drawImage(mask, 0, 0);
     } else {
         drawAiWmStroke(ctx, x, y, x, y);
     }
 }
 
-function onAiWmPointerMove(e) {
+function _flushAiWmMove(clientX, clientY) {
     if (!aiWmState.drawing) return;
-    e.preventDefault();
     const mask = document.getElementById('aiWmMaskCanvas');
+    if (!mask) return;
     const ctx = mask.getContext('2d');
-    const { x, y } = getAiWmCoords(e);
+    const rect = mask.getBoundingClientRect();
+    const x = (clientX - rect.left) * (mask.width / Math.max(rect.width, 1));
+    const y = (clientY - rect.top) * (mask.height / Math.max(rect.height, 1));
 
     if (aiWmState.tool === 'box') {
-        if (aiWmState.boxSnapshot) ctx.putImageData(aiWmState.boxSnapshot, 0, 0);
+        if (aiWmState.boxSnapCanvas) {
+            ctx.clearRect(0, 0, mask.width, mask.height);
+            ctx.drawImage(aiWmState.boxSnapCanvas, 0, 0);
+        }
         ctx.save();
         ctx.globalCompositeOperation = 'source-over';
         ctx.fillStyle = '#f43f5e';
@@ -3078,10 +3236,29 @@ function onAiWmPointerMove(e) {
     }
 }
 
+function onAiWmPointerMove(e) {
+    if (!aiWmState.drawing) return;
+    e.preventDefault();
+    aiWmState.pendingMoveEvent = { clientX: e.clientX, clientY: e.clientY };
+    if (aiWmState.moveRaf) return;
+    aiWmState.moveRaf = requestAnimationFrame(() => {
+        aiWmState.moveRaf = 0;
+        const pt = aiWmState.pendingMoveEvent;
+        if (pt) _flushAiWmMove(pt.clientX, pt.clientY);
+    });
+}
+
 function onAiWmPointerUp(e) {
     if (!aiWmState.drawing) return;
+    if (aiWmState.moveRaf) {
+        cancelAnimationFrame(aiWmState.moveRaf);
+        aiWmState.moveRaf = 0;
+    }
+    if (e && e.clientX !== undefined) {
+        _flushAiWmMove(e.clientX, e.clientY);
+    }
     aiWmState.drawing = false;
-    aiWmState.boxSnapshot = null;
+    aiWmState.pendingMoveEvent = null;
     try {
         document.getElementById('aiWmMaskCanvas')?.releasePointerCapture(e.pointerId);
     } catch (_) {}

@@ -435,7 +435,7 @@ async def api_get_version():
 
 
 @app.get("/api/debug/test-yt")
-async def api_debug_test_yt(url: str = "https://youtu.be/_Mzf9MvmGxM", client: str = "android"):
+def api_debug_test_yt(url: str = "https://youtu.be/_Mzf9MvmGxM", client: str = "android"):
     """Chẩn đoán chi tiết log yt-dlp trực tiếp trên container Render"""
     import subprocess
     cmd = ["python", "-m", "yt_dlp", "-v", "--simulate"]
@@ -460,7 +460,7 @@ async def api_debug_test_yt(url: str = "https://youtu.be/_Mzf9MvmGxM", client: s
 
 
 @app.get("/api/debug/test-bypass")
-async def api_debug_test_bypass(
+def api_debug_test_bypass(
     yt_url: str = "https://youtube.com/shorts/znae4q9rAdU",
     fb_url: str = "https://www.facebook.com/watch/?v=10153231379946729"
 ):
@@ -1198,7 +1198,7 @@ async def api_extract_playlist(req: PlaylistExtractRequest):
     quality = req.quality or "1080p"
 
     try:
-        data = extract_playlist_or_channel(url, max_items=req.max_items or 30)
+        data = await asyncio.to_thread(extract_playlist_or_channel, url, max_items=req.max_items or 30)
         videos = data.get("videos", [])
         added_ids = []
         for v in videos:
@@ -1612,7 +1612,8 @@ async def api_highlights(req: HighlightsRequest):
         raise HTTPException(status_code=400, detail="Không tìm thấy tệp video để cắt Highlights")
 
     try:
-        data = extract_smart_viral_clips(
+        data = await asyncio.to_thread(
+            extract_smart_viral_clips,
             video_path=src_path,
             task_id=req.task_id,
             num_clips=req.num_clips or 3,
@@ -1643,7 +1644,7 @@ async def api_download_highlight_zip(task_id: int):
 
 
 @app.get("/api/highlights/{task_id}/info")
-async def api_get_highlights_info(task_id: int):
+def api_get_highlights_info(task_id: int):
     """
     Kiểm tra và lấy danh sách các clip highlights đã được cắt trước đó của tác vụ
     để người dùng có thể xem lại và tải về bất kỳ lúc nào mà không cần cắt lại.
@@ -1701,7 +1702,7 @@ async def api_audio_separation(req: AudioSeparationRequest):
         raise HTTPException(status_code=400, detail="Không tìm thấy tệp để tách âm thanh")
 
     try:
-        data = separate_vocal_and_beat(src_path, task_id=req.task_id)
+        data = await asyncio.to_thread(separate_vocal_and_beat, src_path, task_id=req.task_id)
         return {"status": "success", "data": data}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Lỗi tách Beat & Vocal: {str(e)[:200]}")
@@ -1738,7 +1739,8 @@ async def api_anti_copyright(req: AntiCopyrightRequest):
         raise HTTPException(status_code=400, detail="Không tìm thấy tệp video để xử lý lách bản quyền")
 
     try:
-        data = apply_anti_copyright_shield(
+        data = await asyncio.to_thread(
+            apply_anti_copyright_shield,
             video_path=src_path,
             task_id=req.task_id,
             mirror=req.mirror if req.mirror is not None else True,
@@ -1840,31 +1842,34 @@ async def api_ai_watermark_detect(
     if len(raw) > 25 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Ảnh quá lớn (tối đa 25MB)")
 
-    try:
+    m_bytes = None
+    if mask is not None and str(tighten).lower() in ("1", "true", "yes"):
+        m_bytes = await mask.read()
+
+    def _detect_work():
         bgr, _ = decode_image_bytes(raw)
         h, w = bgr.shape[:2]
-
-        if mask is not None and str(tighten).lower() in ("1", "true", "yes"):
-            m_bytes = await mask.read()
-            if m_bytes:
-                rough_m = decode_mask_bytes(m_bytes, h, w)
-                tight_m = tighten_selection_mask(bgr, rough_m, sensitivity=sensitivity)
-                overlay_png = mask_to_overlay_png_bytes(tight_m)
-                mask_b64 = "data:image/png;base64," + base64.b64encode(overlay_png).decode("ascii")
-                return {
-                    "status": "success",
-                    "best_corner": corner,
-                    "detected_pixels": int((tight_m > 127).sum()),
-                    "estimated_type": "solid",
-                    "width": w,
-                    "height": h,
-                    "mask_data_url": mask_b64,
-                }
-
+        if m_bytes:
+            rough_m = decode_mask_bytes(m_bytes, h, w)
+            tight_m = tighten_selection_mask(bgr, rough_m, sensitivity=sensitivity)
+            overlay_png = mask_to_overlay_png_bytes(tight_m)
+            mask_b64 = "data:image/png;base64," + base64.b64encode(overlay_png).decode("ascii")
+            return {
+                "status": "success",
+                "best_corner": corner,
+                "detected_pixels": int((tight_m > 127).sum()),
+                "estimated_type": "solid",
+                "width": w,
+                "height": h,
+                "mask_data_url": mask_b64,
+            }
         mask_255, meta = detect_corner_watermark_mask(bgr, corner=corner, sensitivity=sensitivity)
         overlay_png = mask_to_overlay_png_bytes(mask_255)
         mask_b64 = "data:image/png;base64," + base64.b64encode(overlay_png).decode("ascii")
         return {"status": "success", **meta, "mask_data_url": mask_b64}
+
+    try:
+        return await asyncio.to_thread(_detect_work)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Không thể phân tích ảnh: {str(e)[:180]}")
 
@@ -1892,37 +1897,28 @@ async def api_ai_watermark_remove(
     if len(raw) > 25 * 1024 * 1024:
         raise HTTPException(status_code=413, detail="Ảnh quá lớn (tối đa 25MB)")
 
-    try:
+    m_bytes = await mask.read() if mask is not None else None
+    use_refine = str(refine_mask).lower() in ("1", "true", "yes", "on")
+
+    def _remove_work():
         bgr, orig_ext = decode_image_bytes(raw)
         h, w = bgr.shape[:2]
-
-        mask_255 = None
-        if mask is not None:
-            m_bytes = await mask.read()
-            if m_bytes:
-                mask_255 = decode_mask_bytes(m_bytes, h, w)
-
+        mask_255 = decode_mask_bytes(m_bytes, h, w) if m_bytes else None
         if mask_255 is None or int((mask_255 > 127).sum()) == 0:
             mask_255, _ = detect_corner_watermark_mask(bgr, corner=corner, sensitivity=sensitivity)
-
         if int((mask_255 > 127).sum()) == 0:
             raise HTTPException(
                 status_code=400,
                 detail="Chưa xác định được vùng logo cần xóa. Hãy tô cọ trực tiếp hoặc chọn đúng góc chứa logo!",
             )
-
-        use_refine = str(refine_mask).lower() in ("1", "true", "yes", "on")
         res = remove_watermark(bgr, mask_255, mode=mode, refine_mask=use_refine)
-
         fmt = orig_ext.lstrip(".") if output_format in ("", "auto") else output_format
         out_bytes, mime, ext = encode_image_bytes(res["result_bgr"], output_format=fmt)
-
         _cleanup_old_ai_images()
         out_name = f"clean_ai_{uuid.uuid4().hex[:12]}{ext}"
         out_path = os.path.join(PROCESSED_DIR, out_name)
         with open(out_path, "wb") as f:
             f.write(out_bytes)
-
         return {
             "status": "success",
             "filename": out_name,
@@ -1937,6 +1933,9 @@ async def api_ai_watermark_remove(
             "mode_used": res["mode_used"],
             "elapsed_ms": res["elapsed_ms"],
         }
+
+    try:
+        return await asyncio.to_thread(_remove_work)
     except HTTPException:
         raise
     except Exception as e:
@@ -1986,7 +1985,8 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
             src_path = task.get("raw_path") or task.get("final_path")
             if src_path and os.path.exists(src_path):
                 try:
-                    target_path = extract_audio_mp3(
+                    target_path = await asyncio.to_thread(
+                        extract_audio_mp3,
                         src_path,
                         output_path=mp3_path,
                         bitrate=str(get_setting("audio_bitrate", "320k")),
@@ -2009,7 +2009,8 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
             src_path = task.get("raw_path") or task.get("final_path")
             if src_path and os.path.exists(src_path):
                 try:
-                    apply_anti_duplicate_filter(
+                    await asyncio.to_thread(
+                        apply_anti_duplicate_filter,
                         input_path=src_path,
                         output_path=proc_path,
                         target_resolution=get_setting("target_resolution", "1080x1920"),
@@ -2040,7 +2041,8 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
             src_path = task.get("raw_path") or task.get("final_path")
             if src_path and os.path.exists(src_path):
                 try:
-                    target_path = compress_video(
+                    target_path = await asyncio.to_thread(
+                        compress_video,
                         src_path,
                         output_path=comp_path,
                         crf=int(get_setting("compress_crf", 28)),
@@ -2059,7 +2061,7 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
             src_path = task.get("raw_path") or task.get("final_path")
             if src_path and os.path.exists(src_path):
                 try:
-                    target_path = apply_ai_autocaptions(src_path, output_path=cap_path)
+                    target_path = await asyncio.to_thread(apply_ai_autocaptions, src_path, output_path=cap_path)
                 except Exception as e:
                     raise HTTPException(status_code=500, detail=f"Lỗi tạo phụ đề: {str(e)[:150]}")
             else:
@@ -2073,7 +2075,7 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
             src_path = task.get("raw_path") or task.get("final_path")
             if src_path and os.path.exists(src_path):
                 try:
-                    target_path = apply_ai_voiceover_dubbing(src_path, output_path=dub_path)
+                    target_path = await asyncio.to_thread(apply_ai_voiceover_dubbing, src_path, output_path=dub_path)
                 except Exception as e:
                     raise HTTPException(status_code=500, detail=f"Lỗi lồng tiếng: {str(e)[:150]}")
             else:
@@ -2099,7 +2101,7 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
             src_path = task.get("raw_path") or task.get("final_path")
             if src_path and os.path.exists(src_path):
                 try:
-                    data = apply_anti_copyright_shield(src_path, task_id=task_id)
+                    data = await asyncio.to_thread(apply_anti_copyright_shield, src_path, task_id=task_id)
                     target_path = data["file_path"]
                 except Exception as e:
                     raise HTTPException(status_code=500, detail=f"Lỗi lách bản quyền: {str(e)[:150]}")
@@ -2116,7 +2118,8 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
                     wm_img = get_setting("watermark_image_path", None)
                     if not wm_img or not os.path.exists(str(wm_img)):
                         wm_img = CUSTOM_LOGO_PATH if os.path.exists(CUSTOM_LOGO_PATH) else LOGO_PATH
-                    target_path = apply_custom_watermark(
+                    target_path = await asyncio.to_thread(
+                        apply_custom_watermark,
                         input_path=src_path,
                         output_path=out_wm,
                         watermark_type=get_setting("watermark_type", "text"),
@@ -2138,7 +2141,7 @@ async def api_download_file(task_id: int, type: Optional[str] = None):
             raise HTTPException(status_code=404, detail="Tác vụ này không có ảnh slideshow")
         zip_path = os.path.join(PHOTOS_DIR, f"photos_{task_id}.zip")
         if not os.path.exists(zip_path):
-            package_photos_zip(manifest["photo_abs_paths"], zip_path)
+            await asyncio.to_thread(package_photos_zip, manifest["photo_abs_paths"], zip_path)
         return FileResponse(
             path=zip_path,
             filename=f"anh_tiktok_{title}_{task_id}.zip",
@@ -2247,7 +2250,7 @@ async def api_save_settings(req: SettingsRequest):
         try:
             new_workers = int(data["max_concurrent_downloads"])
             task_worker.stop()
-            time.sleep(0.5)
+            await asyncio.sleep(0.5)
             task_worker.start(num_workers=new_workers)
         except Exception:
             pass
